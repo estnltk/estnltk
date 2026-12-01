@@ -267,7 +267,26 @@ class VabamorfMorphHomonymsRetagger(MorphHomonymsRetagger):
         for source_span in source_layer:
             key = (source_span.start, source_span.end)
             predicted_span = predicted_by_span.get(key)
+
+            # initial check for homonyms 
             is_homonym = self._is_homonym_word(source_span.text)
+
+            #compound words
+            if not is_homonym:
+                s_span = (source_span.start, source_span.end)
+                # take initial non-homonyms and only if they seem to be compound words
+                if s_span in candidates_by_span and any(len(elem["root_tokens"])>=2 for elem in candidates_by_span[s_span]):
+                    test_again = []
+                    for elem in candidates_by_span[s_span]:
+                        if len(elem["root_tokens"]) >=2 and elem["root_tokens"] not in test_again:
+                            test_again.append(elem["root_tokens"])
+                    #print("testing again", test_again)
+                    for re_test in test_again:
+                        # if any of the analysis is a compound word where the last word is homonym, then accept it as homonym 
+                        is_homonym = self._is_homonym_word(re_test[-1])
+                        if is_homonym:
+                            break
+
             predicted_label = (
                 self._extract_predicted_label(predicted_span)
                 if predicted_span is not None
@@ -398,6 +417,7 @@ class VabamorfMorphHomonymsRetagger(MorphHomonymsRetagger):
         morph_layer = layers[self.output_layer]
         predicted_by_span = self._build_predicted_span_map(text, layers, status)
         candidates_by_span = self._build_candidate_map(text, layers, status)
+
         self._correct_layer(
             source_layer=morph_layer,
             predicted_by_span=predicted_by_span,
