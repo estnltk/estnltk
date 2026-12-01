@@ -219,7 +219,7 @@ class ElativeConstructionChecker(Retagger):
             return None, potential_match
 
         
-        for obl in tokens[:100] :
+        for obl in tokens:
             if obl["deprel"] != "obl":
                 continue
 
