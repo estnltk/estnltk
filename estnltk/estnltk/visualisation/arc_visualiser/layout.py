@@ -27,7 +27,13 @@ _ARIAL = dict(zip(_ARIAL_CHARS, map(int, _ARIAL_WIDTHS.split()), strict=True))
 
 
 def text_width(text: str, font_size: float, bold: bool = False) -> float:
-    """Approximate rendered width of `text` in a sans-serif font."""
+    """Approximate rendered width of `text` in Arial (or a font with the same
+    widths, such as Liberation Sans).
+
+    Letters with diacritics get the width of the base letter; other characters
+    outside printable ASCII get 0.6 em. Wider fonts render wider than this
+    estimate (see `Style`).
+    """
     units = 0
     for char in text:
         base = unicodedata.normalize("NFD", char)[0]  # õ -> o, š -> s

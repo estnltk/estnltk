@@ -146,18 +146,8 @@ class RelationArcVisualiser:
         highlight: Highlight = None,
         window: int | None = None,
     ) -> list[str]:
-        """SVG strings of all sentence groups, or of those selected.
-
-        `relation` (a Relation or several) draws only those relations.
-        `sentence` keeps the group that contains that sentence. `highlight`
-        takes Relations and spans of any layer of the Text (e.g. `text.ner[0]`,
-        a list of spans or a layer slice), also mixed. It emphasises the
-        relations, the words of the spans and the annotation boxes of the
-        spans, and without `sentence` keeps only the diagrams that contain
-        them. `window` keeps only the highlighted words (or the spans of all
-        drawn relations when nothing is highlighted) and `window` words on each
-        side; `window=0` draws just those words.
-        """
+        """SVG strings of all sentence groups, or of those selected (the
+        arguments are described in `__call__`)."""
         svgs = []
         for _, model in extract_relations(
             layer, self.config, sentence, relation, highlight
@@ -175,7 +165,7 @@ class RelationArcVisualiser:
         highlight: Highlight = None,
         window: int | None = None,
     ) -> str:
-        """SVG string of one diagram (see `svgs` for the arguments).
+        """SVG string of one diagram (the arguments are described in `__call__`).
 
         Raises `ValueError` when the selection gives more than one diagram.
         """
@@ -195,7 +185,7 @@ class RelationArcVisualiser:
         highlight: Highlight = None,
         window: int | None = None,
     ) -> str:
-        """HTML with the diagrams (see `svgs` for the arguments).
+        """HTML with the diagrams (the arguments are described in `__call__`).
 
         Each diagram is in its own horizontally scrollable `div`; wide diagrams
         scroll instead of being scaled down to the notebook cell width.
@@ -213,7 +203,38 @@ class RelationArcVisualiser:
         highlight: Highlight = None,
         window: int | None = None,
     ) -> None:
-        """Display the diagrams in a notebook (see `svgs` for the arguments)."""
+        """Display the diagrams in a notebook.
+
+        Sentences linked by the drawn relations share one diagram (a sentence
+        group). Without `sentence` and `highlight` all groups are drawn;
+        sentences without relations are left out.
+
+        Parameters
+        ----------
+        layer
+            The `RelationLayer` to draw; its `Text` must have the words and
+            sentence layers and the layers used by `rows`, `annotations` and
+            `syntax_layer`.
+        sentence
+            Index of a sentence (negative indices count from the end): draw
+            only the group that contains it, or the sentence alone if it has
+            no relations.
+        relation
+            A `Relation` or several: draw only these relations (and the
+            sentence groups they link).
+        highlight
+            Relations and spans of any layer of the `Text` (e.g. `text.ner[0]`,
+            a list of spans or a layer slice), also mixed. Emphasises the
+            relations, the words of the spans and the annotation boxes of the
+            spans. Highlighted relations must be among the drawn ones. Without
+            `sentence` only the diagrams that contain the highlight are drawn;
+            with `sentence` the highlighted spans must be in its diagram.
+        window
+            Keep only the highlighted words (or, without a highlight, the spans
+            of all drawn relations) and `window` words on each side of them;
+            hidden words become "…". `window=0` draws just those words. `None`
+            (default) draws the whole sentences.
+        """
         display_html(
             self.html_output(layer, sentence, relation, highlight, window), raw=True
         )

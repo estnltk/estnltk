@@ -9,8 +9,19 @@ class Style:
 
     The SVG has its own background (`background`), so the default colours also
     work in dark notebook themes.
+
+    Fonts: the layout does not measure text in the browser; it estimates text
+    widths from the character widths of Arial. The diagrams are laid out
+    correctly with Arial, Helvetica and Liberation Sans (the default
+    `font_family`). Narrower fonts only leave more space between words. Wider
+    fonts, e.g. monospace fonts such as Courier New, Verdana, DejaVu Sans or
+    many serif fonts, make words overlap each other and overflow their boxes;
+    they are not supported. The same holds when none of the default fonts is
+    installed on the viewer's machine and the browser falls back to a wider
+    font. A larger `word_padding` helps a little for slightly wider fonts.
     """
 
+    # Arial-compatible fonts only, see the class docstring
     font_family: str = "Arial, Helvetica, 'Liberation Sans', sans-serif"
     word_font_size: float = 14
     label_font_size: float = 11  # deprel labels
