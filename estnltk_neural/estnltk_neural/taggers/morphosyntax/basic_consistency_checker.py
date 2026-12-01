@@ -19,16 +19,20 @@ class BasicConsistencyChecker(Tagger):
     * {parent_span} {children} -- form stanza layer if "add_parent_and_children=True";
     * {error_type} -- type of error to differentiate between errors found by different taggers 
     * {stanza_pos} {stanza_feats} {stanza_lemma} - from stanza layer; might be removed later on.
+    * {error_type} -- type of error: basic (morph and syntax inconsistency)
+    * {match_type} -- specification of error_type; in this tagger "None"
+    * {paired} -- if error consists of an additional word, then its text and id; in this tagger "None".
+    * {correction} -- correction code or fix type 
     """
 
     conf_param = [ 'output_layer',  "morphosyntax_layer", "input_layers"]
-    output_attributes = ['id', 'lemma', 'root_tokens', 'clitic', 'xpostag', 'feats', 'extended_feats', 'head', 'deprel',  'error_type', 'match_type', 'correction'] # 'parent_span', 'children', , 'stanza_pos', 'stanza_feats', 'stanza_lemma'
+    output_attributes = ['id', 'lemma', 'root_tokens', 'clitic', 'xpostag', 'feats', 'extended_feats', 'head', 'deprel',  'error_type', 'match_type', 'paired', 'correction'] # 'parent_span', 'children', , 'stanza_pos', 'stanza_feats', 'stanza_lemma'
     input_layers = ("words",)
 
     def __init__(self,
                 morphosyntax_layer = None,
-                 output_layer:str="morphosyntax_conflicts",
-                 input_layers=input_layers,
+                output_layer:str="morphosyntax_conflicts",
+                input_layers=input_layers,
                 ):
         """Initialize BasicConsistencyChecker class.
         
@@ -47,10 +51,11 @@ class BasicConsistencyChecker(Tagger):
 
 
     def _make_layer_template(self):
-        return Layer(name=self.output_layer, text_object=None, 
+        layer = Layer(name=self.output_layer, text_object=None, 
                      attributes=self.output_attributes, parent=self.morphosyntax_layer, 
                      ambiguous=True)
-
+        layer.layer.serialisation_module = syntax_v0.__version__
+        return layer 
     
     def _make_layer(self, text, layers, status=None):
 
@@ -63,7 +68,8 @@ class BasicConsistencyChecker(Tagger):
                 annotations = sp.annotations[0]
                 annotation_dict = {}
                 for elem in annotations.keys():
-                    annotation_dict[elem] = annotations[elem]
+                    if elem not in ["parent_span", "children"]:
+                        annotation_dict[elem] = annotations[elem]
                 annotation_dict["error_type"] = "basic"
                 layer.add_annotation(sp.base_span, annotation_dict)
 
@@ -77,8 +83,11 @@ class BasicConsistencyChecker(Tagger):
         Rules should be added in this function for now.
         """
         annotations = span.annotations[0]
-        #feats = annotations["extended_feats"].split(",") # uuema versiooni jaoks
-        feats = annotations["feats"].keys() # vanem versioon 
+        feats = annotations["extended_feats"].split(" ") #.split(",") # uuema versiooni jaoks
+        #feats = annotations["feats"].keys() # vanem versioon 
+        feats = [f.strip() for f in feats if f.strip() != ""]
+        #print(span.text, feats)
+
         deprel = annotations["deprel"]
 
         # when nsubj is not in nominative/partitive case

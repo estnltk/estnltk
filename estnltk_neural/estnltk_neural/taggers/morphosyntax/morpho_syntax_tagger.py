@@ -25,20 +25,22 @@ class MorphoSyntaxTagger(Tagger):
     * {stanza_pos} {stanza_feats} {stanza_lemma}  -- from stanza layer, required for transaction tables
     """
 
-    conf_param = [ 'morph_analysis_tagger', 'morph_extended_tagger', 'stanza_tagger', 'output_layer',  'input_layers', 'morph_analysis_layer', 'words_layer']
-    output_attributes = ['id', 'lemma', 'root_tokens', 'clitic', 'xpostag', 'feats', 'extended_feats', 'head', 'deprel', 'stanza_pos', 'stanza_feats', 'stanza_lemma', 'parent_span', 'children']
+    conf_param = [ 'morph_analysis_tagger', 'morph_extended_tagger', 'stanza_tagger', 'homonym_retagger', 'output_layer',  'input_layers', 'morph_analysis_layer', 'words_layer', 'use_homonym_retagger']
+    output_attributes = ['id', 'lemma', 'root_tokens', 'clitic', 'xpostag', 'feats', 'extended_feats', 'head', 'deprel', 'stanza_pos', 'stanza_feats', 'stanza_lemma', 'parent_span', 'children', "homonym_correction"]
     input_layers = ('words', 'sentences')
 
     def __init__(self,
                 morph_analysis_tagger=None,
-                 morph_extended_tagger = None,
-                 stanza_tagger = None,
+                morph_extended_tagger = None,
+                stanza_tagger = None,
+                homonym_retagger = None,
                 morph_analysis_layer = None,
-                 output_layer:str="morphosyntax",
-                 input_layers=input_layers,
+                output_layer:str="morphosyntax",
+                input_layers=input_layers,
                 words_layer='words',
+                use_homonym_retagger=True,
                 ):
-        """Initialize VabamorfWithBertTagger class.
+        """Initialize MorphoSyntaxTagger class.
         
         Parameters
         ----------
@@ -52,10 +54,13 @@ class MorphoSyntaxTagger(Tagger):
             If tagger is given, then a new morph_analsysi layer will be created.
         morph_extended_tagger: Tagger (default: None)
             Tagger that is used to create the morph_extended layer.
-            This tagger needs to be defined by the used and passed into this tagger.
+            This tagger needs to be defined by the user and passed into this tagger.
         stanza_tagger: Tagger (default: None)
             Tagger that is used to create the stanza_syntax layer.
-            This tagger needs to be defined by the used and passed into this tagger.
+            This tagger needs to be defined by the user and passed into this tagger.
+        homonym_retagger: Tagger (default: None)
+            Tagger that is used to create the homonym corrections in morph layer.
+            This tagger needs to be defined by the user and passed into this tagger.
         morph_analysis_layer: str (default: None)
             Name of the existing morph_analysis/Vabamorf layer that will be used 
             for morph_extended and stanza_syntax layers.
@@ -71,23 +76,46 @@ class MorphoSyntaxTagger(Tagger):
         self.input_layers=input_layers
         self.morph_analysis_layer = morph_analysis_layer
         self.words_layer= words_layer
+        self.use_homonym_retagger = use_homonym_retagger
 
         if not morph_extended_tagger or not stanza_tagger: 
             # TODO: if necessary layers have been created separately, maybe allow the usage of existing layers
             raise ValueError('(!) The morph_extended and stanza_syntax taggers have to be initialized and passed to MorphoSyntaxTagger.')
 
+        if self.use_homonym_retagger and not homonym_retagger:
+            raise ValueError('If use_homonym_retagger is "True" then homonym_retagger has to be provided.')
+
         if not morph_analysis_tagger and self.morph_analysis_layer: # use an existing layer 
             self.morph_analysis_layer = morph_analysis_layer
             self.morph_analysis_tagger = None
             self.input_layers += (self.morph_analysis_layer,)
-        elif not morph_analysis_tagger and not self.morph_analysis_layer: # use an existing layer 
+        elif not morph_analysis_tagger and not self.morph_analysis_layer: 
             raise ValueError('(!) Please provide either a morph_analysis tagger or layer name.')
         else:
             self.morph_analysis_tagger = morph_analysis_tagger
             self.morph_analysis_layer = self.morph_analysis_tagger.output_layer
 
+        self.homonym_retagger = homonym_retagger
         self.morph_extended_tagger = morph_extended_tagger
         self.stanza_tagger = stanza_tagger
+
+
+        # Check that configurations of VabamorfWithBertTagger (vbt) and VabamorfMorphHomonymsRetagger match
+        # input and output layers 
+        if self.homonym_retagger:
+            assert self.morph_analysis_layer == self.homonym_retagger.output_layer
+        if self.morph_analysis_tagger and self.homonym_retagger:
+            assert self.morph_analysis_tagger.input_layers[0] == self.homonym_retagger.words_layer
+            assert self.morph_analysis_tagger.input_layers[1] == self.homonym_retagger.sentences_layer
+            assert len(self.morph_analysis_tagger.input_layers) == 2 # No third layer: compound_tokens
+            # morph analysis configuration parameters 
+            assert self.morph_analysis_tagger.slang_lex == self.homonym_retagger.slang_lex
+            assert self.morph_analysis_tagger.compound == self.homonym_retagger.compound
+            assert self.morph_analysis_tagger.phonetic == self.homonym_retagger.phonetic
+            assert self.morph_analysis_tagger.stem == self.homonym_retagger.stem
+            assert self.morph_analysis_tagger.use_postanalysis == self.homonym_retagger.use_postanalysis
+            assert self.morph_analysis_tagger.vabamorf.guess == self.homonym_retagger._vabamorf_analyzer.guess
+            assert self.morph_analysis_tagger.vabamorf.propername == self.homonym_retagger._vabamorf_analyzer.propername
 
 
     def _make_layer_template(self):
@@ -115,7 +143,22 @@ class MorphoSyntaxTagger(Tagger):
         layers2[self.input_layers[1]] = layers[self.input_layers[1]]  # sentences
         layers2[self.morph_analysis_layer] = morph_analysis_layer
 
-        
+        # homonyms corrector
+        homonym_corrections = {}
+        if self.use_homonym_retagger:
+            self.homonym_retagger.change_layer( text, layers2, status )
+
+            # Extract correction flags and remove the extra attribute - needed because the extra attribute gives error in MorphExtendedTagger
+            for span in layers2[self.morph_analysis_layer]:
+                for ann in span.annotations:
+                    if 'homonym_correction' in ann:
+                        homonym_corrections[span.base_span] = ann['homonym_correction'] if ann['homonym_correction'] != "none" else None
+                        del ann['homonym_correction']
+
+            morph_analysis_layer.attributes = tuple(
+                attr for attr in morph_analysis_layer.attributes
+                if attr != 'homonym_correction'
+            )
 
         #   morph_extended
         if self.morph_extended_tagger: # create morph_extended layer 
@@ -156,6 +199,10 @@ class MorphoSyntaxTagger(Tagger):
             annotation_dict['stanza_pos'] = syntax_ann['upostag']
             annotation_dict['stanza_feats'] = syntax_ann['feats']
             annotation_dict['stanza_lemma'] = syntax_ann['lemma']
+
+            if self.use_homonym_retagger:
+                correction_flags = homonym_corrections[analysis_span.base_span]
+                annotation_dict['homonym_correction'] = correction_flags
 
             layer.add_annotation(analysis_span.base_span, annotation_dict)
             word_id += 1

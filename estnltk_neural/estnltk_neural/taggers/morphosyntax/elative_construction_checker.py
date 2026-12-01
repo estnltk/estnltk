@@ -28,6 +28,10 @@ class ElativeConstructionChecker(Retagger):
     * {head} {deprel} -- form stanza layer;
     * {parent_span} {children} -- form stanza layer if "add_parent_and_children=True";
     * {stanza_pos} {stanza_feats} {stanza_lemma} - from stanza layer; might be removed later on.
+    * {error_type} -- type of error: elative (elative construction)
+    * {match_type} -- specification of error_type: linear_match, move_next, move_further, potential_match
+    * {paired} -- if error consists of an additional word, then its text and id
+    * {correction} -- correction code or fix type 
 
     This tagger works either as a tagger (A) or as a retagger (B), depending on 
        whether the flag <code>use_retag</code> is disabled or enabled. As a Tagger, 
@@ -45,7 +49,7 @@ class ElativeConstructionChecker(Retagger):
     """
 
     conf_param = [ 'output_layer',  "morphosyntax_layer", "input_layers", "use_retag", "elative_dict"]
-    output_attributes = ['id', 'lemma', 'root_tokens', 'clitic', 'xpostag', 'feats', 'extended_feats', 'head', 'deprel', 'error_type', 'match_type', 'correction']
+    output_attributes = ['id', 'lemma', 'root_tokens', 'clitic', 'xpostag', 'feats', 'extended_feats', 'head', 'deprel', 'error_type', 'match_type', 'paired', 'correction']
 
     def __init__(self,
                 morphosyntax_layer = None,
@@ -98,10 +102,12 @@ class ElativeConstructionChecker(Retagger):
             annotations = res[0].annotations[0]
             annotation_dict = {}
             for elem in annotations.keys():
-                annotation_dict[elem] = annotations[elem]
+                if elem not in ["parent_span", "children"]:
+                    annotation_dict[elem] = annotations[elem]
             annotation_dict["error_type"] = "elative"
             annotation_dict["match_type"] = res[2]
-            annotation_dict["correction"] = res[1]
+            annotation_dict["paired"] = {"text:":res[1].text, "id": res[1]["id"], "parent_span":None, "children":None}
+            annotation_dict["correction"] = None
             layer.add_annotation(res[0].base_span, annotation_dict)
 
         return layer
@@ -109,7 +115,7 @@ class ElativeConstructionChecker(Retagger):
 
     def _change_layer(self, text, layers, status=None):
 
-        assert self.output_layer in text.layers, f"Missing {self.output_layer} layer!"
+        assert self.output_layer in layers, f"Missing {self.output_layer} layer!"
 
         conflicts_layer = layers[self.output_layer]
         
@@ -119,10 +125,12 @@ class ElativeConstructionChecker(Retagger):
             annotations = res[0].annotations[0]
             annotation_dict = {}
             for elem in annotations.keys():
-                annotation_dict[elem] = annotations[elem]
+                if elem not in ["parent_span", "children"]:
+                    annotation_dict[elem] = annotations[elem]
             annotation_dict["error_type"] = "elative"
             annotation_dict["match_type"] = res[2]
-            annotation_dict["correction"] = res[1]
+            annotation_dict["paired"] = {"text:":res[1].text, "id": res[1]["id"], "parent_span":None, "children":None}
+            annotation_dict["correction"] = None
             conflicts_layer.add_annotation(res[0].base_span, annotation_dict)
 
 
@@ -144,8 +152,13 @@ class ElativeConstructionChecker(Retagger):
         
         def find_descendant_match(root, targets):
             stack = [root]
+            visited = set()
+
             while stack:
                 node = stack.pop()
+                if node["id"] in visited:
+                    continue
+                visited.add(node["id"])
                 if node.text in targets or node["lemma"] in targets:
                     return node
                 stack.extend(children[node["id"]])
@@ -187,10 +200,10 @@ class ElativeConstructionChecker(Retagger):
                 if tok.text in targets or tok["lemma"] in targets:
                     return tok, potential_match
                 # firts noun that is not in target list 
-                if potential_match is None and tok["upostag"]=="S":
+                if potential_match is None and tok["xpostag"]=="S":
                     potential_match = tok
                 # adjectives etc 
-                if tok["upostag"] in {"A", "D", "P", "N"}: #{"ADJ", "ADV", "DET", "NUM"}:
+                if tok["xpostag"] in {"A", "D", "P", "N"}: #{"ADJ", "ADV", "DET", "NUM"}:
                     i += 1
                     continue
                 if tok["deprel"] in allowed_between:
@@ -200,13 +213,13 @@ class ElativeConstructionChecker(Retagger):
                 if potential_match is not None:
                     break
                 # not adjective etc and not target 
-                if tok["upostag"] not in {"A", "D", "P", "N"}:
+                if tok["xpostag"] not in {"A", "D", "P", "N"}:
                     break
                 i += 1
             return None, potential_match
 
         
-        for obl in tokens:
+        for obl in tokens[:100] :
             if obl["deprel"] != "obl":
                 continue
 
