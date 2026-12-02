@@ -2141,7 +2141,7 @@ class PgCollection:
                     if not layer_table_exists(self.storage, self.name, layer, layer_type=deletable_layer_types[layer], 
                                                                                  omit_commit=True, omit_rollback=True):
                         raise PgCollectionException(
-                            "The table for the {} layer {!r} does not exist.".format(layer_type, layer))
+                            "The table for the {} layer {!r} does not exist.".format(deletable_layer_types[layer], layer))
                     # Delete layer (omit commit to avoid releasing a lock)
                     self._structure.delete_layer(layer, omit_commit=True)
             except Exception:
