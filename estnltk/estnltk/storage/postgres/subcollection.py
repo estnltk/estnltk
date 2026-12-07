@@ -14,7 +14,6 @@ from estnltk.storage import postgres as pg
 from estnltk.storage.postgres.collection import PgCollectionException
 
 
-
 class PgSubCollection:
     """
     Wrapper class that provides read-only access to a subset of a collection.
@@ -216,12 +215,16 @@ class PgSubCollection:
                 table_name_parts = pg.deconstruct_table_name(table)
                 layer_name = table_name_parts['layer']
                 table_type = table_name_parts['type']
+                table_suffix = table_name_parts['suffix']
                 # A sanity check
-                if (layer_name is None) or (table_type not in ['detached', 'fragmented', 'ngrams']):
-                    raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
-                                     'be either a layer table name or a ngrams index '+\
-                                     'table name.')
-                if not self._left_join_sparse_layers:
+                if layer_name is None or (table_type not in ['detached', 'fragmented', 'ngrams']):
+                    if table_suffix not in pg.ADDITIONAL_TABLE_SUFFIXES:
+                        extra_msg = f' or with a suffix from {pg.ADDITIONAL_TABLE_SUFFIXES!r}' \
+                                     if pg.ADDITIONAL_TABLE_SUFFIXES else ''
+                        raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
+                                         'be either a layer table name or a ngrams index '+\
+                                         f'table name{extra_msg}.')
+                if not self._left_join_sparse_layers and layer_name is not None:
                     # check whether we have a sparse layer
                     if self.collection.is_sparse( layer_name ):
                         # force using inner join

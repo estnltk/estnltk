@@ -581,7 +581,7 @@ class TestPgCollection(unittest.TestCase):
                 raise NotImplementedError()
             @property
             def required_layer_ngram_indexes(self):
-                return NotImplementedError()
+                raise NotImplementedError()
         # Create collection
         collection_name = get_random_collection_name()
         collection = self.storage.add_collection(collection_name)

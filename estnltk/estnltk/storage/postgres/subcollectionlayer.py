@@ -6,7 +6,6 @@ from estnltk import logger, Progressbar
 from estnltk.converters import dict_to_layer
 from estnltk.storage import postgres as pg
 
-
 class PgSubCollectionLayer:
     """
     Wrapper class that provides read-only access to a subset of a collection.
@@ -108,11 +107,15 @@ class PgSubCollectionLayer:
                 table_name_parts = pg.deconstruct_table_name(table)
                 layer_name = table_name_parts['layer']
                 table_type = table_name_parts['type']
+                table_suffix = table_name_parts['suffix']
                 # A sanity check
-                if (layer_name is None) or (table_type not in ['detached', 'fragmented', 'ngrams']):
+                if layer_name is None and (table_type not in ['detached', 'fragmented', 'ngrams']):
+                    # TODO: make it possible to use pg.ADDITIONAL_TABLE_SUFFIXES
+                    extra_msg = f' or with a suffix from {pg.ADDITIONAL_TABLE_SUFFIXES!r}' \
+                                 if pg.ADDITIONAL_TABLE_SUFFIXES else ''
                     raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
                                      'be either a layer table name or a ngrams index '+\
-                                     'table name.')
+                                     f'table name{extra_msg}.')
                 if self.skip_empty:
                     # check whether we have a sparse layer
                     if self.collection.is_sparse( layer_name ):

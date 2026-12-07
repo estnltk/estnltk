@@ -110,11 +110,15 @@ class PgSubCollectionFragments:
             table_name_parts = pg.deconstruct_table_name(table_name)
             layer_name = table_name_parts['layer']
             layer_type = table_name_parts['type']
+            table_suffix = table_name_parts['suffix']
             # A sanity check
-            if (layer_name is None) or (layer_type not in ['detached', 'fragmented']):
+            if layer_name is None and (table_type not in ['detached', 'fragmented']):
+                # TODO: make it possible to use pg.ADDITIONAL_TABLE_SUFFIXES
+                extra_msg = f' or with a suffix from {pg.ADDITIONAL_TABLE_SUFFIXES!r}' \
+                             if pg.ADDITIONAL_TABLE_SUFFIXES else ''
                 raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
                                  'be either a layer table name or a fragmented '+\
-                                 'layer table name.')
+                                 f'layer table name{extra_msg}.')
             required_layer_tables.append( \
                 pg.layer_table_identifier(self.collection.storage, self.collection.name, layer_name, layer_type=layer_type))
 

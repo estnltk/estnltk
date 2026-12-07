@@ -4,6 +4,7 @@ from psycopg2.sql import Composed, SQL
 from estnltk.storage.postgres import deconstruct_table_name
 from estnltk.storage.postgres.pg_operations import table_identifier
 from estnltk.storage.postgres.pg_operations import collection_table_identifier
+from estnltk.storage.postgres.sql_composition.sql_table_naming import ADDITIONAL_TABLE_SUFFIXES
 
 
 
@@ -53,11 +54,15 @@ class FromClause(Composed):
             table_name_parts = deconstruct_table_name(table)
             layer_name = table_name_parts['layer']
             table_type = table_name_parts['type']
+            table_suffix = table_name_parts['suffix']
             # A sanity check
             if (layer_name is None) or (table_type not in ['detached', 'fragmented', 'ngrams']):
-                raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
-                                 'be either a layer table name or a ngrams index '+\
-                                 'table name.')
+                if table_suffix not in ADDITIONAL_TABLE_SUFFIXES:
+                    extra_msg = f' or with a suffix from {ADDITIONAL_TABLE_SUFFIXES!r}' \
+                                 if ADDITIONAL_TABLE_SUFFIXES else ''
+                    raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
+                                     'be either a layer table name or a ngrams index '+\
+                                     f'table name{extra_msg}.')
             if table_no < len(join_types):
                 # Validate given join type
                 join_type = join_types[table_no]
@@ -71,7 +76,7 @@ class FromClause(Composed):
                 # Use default join types:
                 # non-sparse layer -> INNER JOIN
                 # sparse layer -> LEFT OUTER JOIN
-                if collection.is_sparse( layer_name ):
+                if layer_name is not None and collection.is_sparse(layer_name):
                     join_types.append('LEFT OUTER JOIN')
                 else:
                     join_types.append('INNER JOIN')
@@ -134,11 +139,15 @@ class FromClause(Composed):
             table_name_parts = deconstruct_table_name(table)
             layer_name = table_name_parts['layer']
             table_type = table_name_parts['type']
+            table_suffix = table_name_parts['suffix']
             # A sanity check
             if (layer_name is None) or (table_type not in ['detached', 'fragmented', 'ngrams']):
-                raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
-                                 'be either a layer table name or a ngrams index '+\
-                                 'table name.')
+                if table_suffix not in ADDITIONAL_TABLE_SUFFIXES:
+                    extra_msg = f' or with a suffix from {ADDITIONAL_TABLE_SUFFIXES!r}' \
+                                 if ADDITIONAL_TABLE_SUFFIXES else ''
+                    raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
+                                     'be either a layer table name or a ngrams index '+\
+                                     f'table name{extra_msg}.')
             # Create JOIN condition
             table_id = table_identifier(collection.storage, table)
             join_condition = \
