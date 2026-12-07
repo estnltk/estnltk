@@ -52,13 +52,9 @@ class LayerNgramQuery(Query):
         self.layer_ngram_query = layer_ngram_query
         self.kwargs = kwargs
 
-    @property
-    def required_layers(self) -> Set[str]:
-        return set()
-
-    @property
-    def required_layer_ngram_indexes(self) -> Set[str]:
-        return { *self.layer_ngram_query }
+    def required_tables(self, collection: 'PgCollection') -> Set[str]:
+        return { layer_ngrams_table_name(collection.name, layer_name) 
+                 for layer_name in self.layer_ngram_query }
 
     def validate( self, collection: 'PgCollection' ):
         """ Validates that this collection has detached layer table with appropriate ngram columns.

@@ -14,8 +14,7 @@ class SubstringQuery(Query):
     def __init__(self, substring):
         self.substring = substring
 
-    @property
-    def required_layers(self) -> Set[str]:
+    def required_tables(self, collection: 'PgCollection') -> Set[str]:
         return set()
 
     def eval(self, collection: 'PgCollection'):

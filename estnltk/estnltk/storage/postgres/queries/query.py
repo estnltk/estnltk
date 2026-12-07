@@ -26,54 +26,39 @@ class Node:
 
     def eval(self, collection: 'PgCollection'):
         """Operations and leaf nodes should implement it"""
-        raise NotImplemented()
+        raise NotImplementedError()
 
 
 class BinaryOperation(Node):
     def __init__(self, left, right):
         self.left, self.right = left, right
 
+    def required_tables(self, collection: 'PgCollection') -> Set[str]:
+        """Returns union of tables required by the left and right operands."""
+        return set(self.left.required_tables(collection)) | \
+               set(self.right.required_tables(collection))
 
 class And(BinaryOperation):
     def eval(self, collection: 'PgCollection'):
         return SQL("({} AND {})").format(self.left.eval(collection),
                                          self.right.eval(collection))
-    @property
-    def required_layers(self) -> Set[str]:
-        return (self.left.required_layers).union( self.right.required_layers )
-
-    @property
-    def required_layer_ngram_indexes(self) -> Set[str]:
-        return (self.left.required_layer_ngram_indexes).union( self.right.required_layer_ngram_indexes )
 
 class Or(BinaryOperation):
     def eval(self, collection: 'PgCollection'):
         return SQL("({} OR {})").format(self.left.eval(collection),
                                         self.right.eval(collection))
-    @property
-    def required_layers(self) -> Set[str]:
-        return (self.left.required_layers).union( self.right.required_layers )
-
-    @property
-    def required_layer_ngram_indexes(self) -> Set[str]:
-        return (self.left.required_layer_ngram_indexes).union( self.right.required_layer_ngram_indexes )
 
 class Query(Node):
     def eval(self, collection: 'PgCollection'):
         """Returns string representation of a (leaf) node"""
-        raise NotImplemented()
+        raise NotImplementedError()
 
-    @property
-    def required_layers(self) -> Set[str]:
-        """Returns list of detached collection layers used in query"""
-        raise NotImplemented()
-
-    @property
-    def required_layer_ngram_indexes(self) -> Set[str]:
-        """Returns list of layers whose ngram indexes are used in query"""
-        # TODO: find a way to merge required_layers & required_layer_ngram_indexes
-        return set()
-
+    def required_tables(self, collection: 'PgCollection') -> Set[str]:
+        """Returns names of the auxiliary tables (e.g. detached layer tables, 
+        fragmented layer tables, layer ngram index tables) that must be joined 
+        with the collection table so that the SQL returned by `eval(collection)` 
+        is valid. The collection table itself is not included."""
+        raise NotImplementedError()
 
 # TODO: test or remove
 class SimpleQuery(Query):

@@ -93,8 +93,7 @@ class MetadataQuery(Query):
         self._meta_values = self._raw_meta_values
 
 
-    @property
-    def required_layers(self) -> Set[str]:
+    def required_tables(self, collection: 'PgCollection') -> Set[str]:
         return set()
 
     def eval(self, collection: 'PgCollection'):

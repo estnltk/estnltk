@@ -1,8 +1,6 @@
-from psycopg2.sql import Composed, SQL
+import warnings
 
-from estnltk.storage.postgres import fragment_table_name
-from estnltk.storage.postgres import layer_table_name
-from estnltk.storage.postgres import layer_ngrams_table_name
+from psycopg2.sql import Composed, SQL
 
 from estnltk.storage.postgres.queries.query import Query
 
@@ -46,17 +44,19 @@ class WhereClause(Composed):
 
     @staticmethod
     def get_required_tables_from_query(collection, query: Query):
-        required_tables = []
-        if query is not None:
-            for layer_name in sorted(set( query.required_layers )):
-                layer_type = collection.structure[layer_name]['layer_type']
-                if layer_type == 'fragmented': 
-                    required_tables.append( fragment_table_name(collection.name, layer_name) )
-                elif layer_type == 'detached': 
-                    required_tables.append( layer_table_name(collection.name, layer_name) )
-            for layer_name in sorted(set( query.required_layer_ngram_indexes )):
-                required_tables.append( layer_ngrams_table_name(collection.name, layer_name) )
-        return required_tables
+        if query is None:
+            return []
+        # Backwards compatibility: check for the old version of Query, which 
+        # had @property-s required_layers and required_layer_ngram_indexes 
+        if isinstance(getattr(type(query), 'required_layers', None), property):
+            # Ignore @property-s required_layers & required_layer_ngram_indexes 
+            warnings.warn( f'Old version of the Query interface detected in {type(query)}. '+\
+                            'Ignoring its @property required_layers and assuming the query '+\
+                            f'has no required tables. Please update the class {type(query)} '
+                            f'and replace required_layers with method required_tables(self, '+\
+                            'collection: PgCollection) -> Set[str].' )
+            return []
+        return sorted(set( query.required_tables(collection) ))
 
     def __bool__(self):
         return bool(self.seq)

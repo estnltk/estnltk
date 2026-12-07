@@ -568,6 +568,36 @@ class TestPgCollection(unittest.TestCase):
 
         self.storage.delete_collection(collection.name)
 
+    def test_old_query_implementation_gives_warning(self):
+        # Test that old version of Query gives a warning
+        from psycopg2.sql import SQL
+        from estnltk.storage.postgres.queries.query import Query
+        # Create an old implementation of Query
+        class OldQuery(Query):
+            def eval(self, collection: 'PgCollection'):
+                return SQL('TRUE')
+            @property
+            def required_layers(self):
+                raise NotImplementedError()
+            @property
+            def required_layer_ngram_indexes(self):
+                return NotImplementedError()
+        # Create collection
+        collection_name = get_random_collection_name()
+        collection = self.storage.add_collection(collection_name)
+        with collection.insert() as collection_insert:
+            text1 = Text('Ööbik laulab.')
+            id1 = collection_insert(text1, key=1)
+            text2 = Text('Mis kell on?')
+            id2 = collection_insert(text2, key=2)
+        with self.assertWarnsRegex(UserWarning, \
+                  'Old version of the Query interface detected' ):
+            # UserWarning: Old version of the Query interface detected 
+            # in OldQuery. Note: @property-s required_layers and 
+            # required_layer_ngram_indexes will be completely ignored. 
+            res = list( collection.select(query = OldQuery()) )
+        self.assertEqual(len(res), 2)
+        self.storage.delete_collection(collection.name)
 
     def test_insert_fails(self):
         # Test that collection operations do not work if someone 

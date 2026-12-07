@@ -15,8 +15,7 @@ class IndexQuery(Query):
     def __init__(self, keys: Union[int, List[int]]):
         self._keys = keys
 
-    @property
-    def required_layers(self) -> Set[str]:
+    def required_tables(self, collection: 'PgCollection') -> Set[str]:
         return set()
 
     def eval(self, collection: 'PgCollection'):

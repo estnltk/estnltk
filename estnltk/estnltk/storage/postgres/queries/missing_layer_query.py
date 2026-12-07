@@ -35,7 +35,7 @@ class MissingLayerQuery(Query):
         )
         return pat
 
-    @property
-    def required_layers(self) -> Set[str]:
-        # No detached layers are joined with the collection
+    def required_tables(self, collection: 'PgCollection') -> Set[str]:
+        # No layer tables are joined with the collection
+        # (the layer table is only used inside the NOT EXISTS subquery)
         return set()
