@@ -218,9 +218,9 @@ class PgSubCollection:
                 table_suffix = table_name_parts['suffix']
                 # A sanity check
                 if layer_name is None or (table_type not in ['detached', 'fragmented', 'ngrams']):
-                    if table_suffix not in pg.ADDITIONAL_TABLE_SUFFIXES:
-                        extra_msg = f' or with a suffix from {pg.ADDITIONAL_TABLE_SUFFIXES!r}' \
-                                     if pg.ADDITIONAL_TABLE_SUFFIXES else ''
+                    if table_suffix not in pg.AUXILIARY_TABLE_SUFFIXES:
+                        extra_msg = f' or with a suffix from {pg.AUXILIARY_TABLE_SUFFIXES!r}' \
+                                     if pg.AUXILIARY_TABLE_SUFFIXES else ''
                         raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
                                          'be either a layer table name or a ngrams index '+\
                                          f'table name{extra_msg}.')

@@ -110,13 +110,13 @@ class PgSubCollectionLayer:
                 table_suffix = table_name_parts['suffix']
                 # A sanity check
                 if layer_name is None and (table_type not in ['detached', 'fragmented', 'ngrams']):
-                    # TODO: make it possible to use pg.ADDITIONAL_TABLE_SUFFIXES
-                    extra_msg = f' or with a suffix from {pg.ADDITIONAL_TABLE_SUFFIXES!r}' \
-                                 if pg.ADDITIONAL_TABLE_SUFFIXES else ''
-                    raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
-                                     'be either a layer table name or a ngrams index '+\
-                                     f'table name{extra_msg}.')
-                if self.skip_empty:
+                    if table_suffix not in pg.AUXILIARY_TABLE_SUFFIXES:
+                        extra_msg = f' or with a suffix from {pg.AUXILIARY_TABLE_SUFFIXES!r}' \
+                                     if pg.AUXILIARY_TABLE_SUFFIXES else ''
+                        raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
+                                         'be either a layer table name or a ngrams index '+\
+                                         f'table name{extra_msg}.')
+                if self.skip_empty and layer_name is not None:
                     # check whether we have a sparse layer
                     if self.collection.is_sparse( layer_name ):
                         # force using inner join

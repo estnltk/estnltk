@@ -18,14 +18,16 @@ def layer_ngrams_table_name(collection_name, layer_name):
     return '{}__{}__ngrams'.format(collection_name, layer_name)
 
 """
-Additional suffixes that a table supporting a collection is allowed to have. 
+Suffixes that are used to detect extra auxiliary tables. 
 If provided, then tables with these suffixes can be declared as required_tables 
 in queries and can be used as required extra tables in the process of building 
 a FROM clause (pg.FromClause). 
-Assuming the default table naming convention, where a supporting table is named 
+Assuming the default table naming convention, where an auxiliary table is named 
 either as f'{collection}__{suffix}' or f'{collection}__{layer}__{suffix}'. 
+Every auxiliary table must have "text_id" column which will be used to JOIN 
+table's rows to collection's rows. 
 """
-ADDITIONAL_TABLE_SUFFIXES = []
+AUXILIARY_TABLE_SUFFIXES = []
 
 def deconstruct_table_name(table_name):
     '''Deconstructs `table_name` string into collection name, table suffix, 

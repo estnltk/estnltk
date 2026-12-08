@@ -104,7 +104,7 @@ class PgSubCollectionFragments:
             return SQL("SELECT {} FROM {}").format(SQL(', ').join(selected_columns), collection_identifier)
 
         # Build a join clauses to merge required layers by text_id
-        required_layer_tables = []
+        required_tables = []
         for table_name in required_extra_tables:
             # Attempt to parse table type and layer name from table name
             table_name_parts = pg.deconstruct_table_name(table_name)
@@ -113,20 +113,27 @@ class PgSubCollectionFragments:
             table_suffix = table_name_parts['suffix']
             # A sanity check
             if layer_name is None and (table_type not in ['detached', 'fragmented']):
-                # TODO: make it possible to use pg.ADDITIONAL_TABLE_SUFFIXES
-                extra_msg = f' or with a suffix from {pg.ADDITIONAL_TABLE_SUFFIXES!r}' \
-                             if pg.ADDITIONAL_TABLE_SUFFIXES else ''
-                raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
-                                 'be either a layer table name or a fragmented '+\
-                                 f'layer table name{extra_msg}.')
-            required_layer_tables.append( \
-                pg.layer_table_identifier(self.collection.storage, self.collection.name, layer_name, layer_type=layer_type))
+                if table_suffix not in pg.AUXILIARY_TABLE_SUFFIXES:
+                    extra_msg = f' or with a suffix from {pg.AUXILIARY_TABLE_SUFFIXES!r}' \
+                                 if pg.AUXILIARY_TABLE_SUFFIXES else ''
+                    raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
+                                     'be either a layer table name or a fragmented '+\
+                                     f'layer table name{extra_msg}.')
+            if layer_name is not None:
+                # A layer table
+                required_tables.append( \
+                    pg.layer_table_identifier(self.collection.storage, self.collection.name, layer_name, layer_type=layer_type))
+            else:
+                # An auxiliary table
+                assert table_suffix in pg.AUXILIARY_TABLE_SUFFIXES
+                required_tables.append( \
+                    pg.table_identifier(self.collection.storage, table_name))
 
         join_condition = SQL(" AND ").join(SQL('{}."id" = {}."text_id"').format(collection_identifier,
                                                                                 layer_table_identifier)
-                                           for layer_table_identifier in required_layer_tables)
+                                           for layer_table_identifier in required_tables)
 
-        required_tables = SQL(', ').join((collection_identifier, *required_layer_tables))
+        required_tables = SQL(', ').join((collection_identifier, *required_tables))
         if self._selection_criterion:
             return SQL("SELECT {} FROM {} WHERE {} AND {}").format(SQL(', ').join(selected_columns),
                                                                    required_tables,

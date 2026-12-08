@@ -4,7 +4,7 @@ from psycopg2.sql import Composed, SQL
 from estnltk.storage.postgres import deconstruct_table_name
 from estnltk.storage.postgres.pg_operations import table_identifier
 from estnltk.storage.postgres.pg_operations import collection_table_identifier
-from estnltk.storage.postgres.sql_composition.sql_table_naming import ADDITIONAL_TABLE_SUFFIXES
+from estnltk.storage.postgres.sql_composition.sql_table_naming import AUXILIARY_TABLE_SUFFIXES
 
 
 
@@ -57,9 +57,9 @@ class FromClause(Composed):
             table_suffix = table_name_parts['suffix']
             # A sanity check
             if (layer_name is None) or (table_type not in ['detached', 'fragmented', 'ngrams']):
-                if table_suffix not in ADDITIONAL_TABLE_SUFFIXES:
-                    extra_msg = f' or with a suffix from {ADDITIONAL_TABLE_SUFFIXES!r}' \
-                                 if ADDITIONAL_TABLE_SUFFIXES else ''
+                if table_suffix not in AUXILIARY_TABLE_SUFFIXES:
+                    extra_msg = f' or with a suffix from {AUXILIARY_TABLE_SUFFIXES!r}' \
+                                 if AUXILIARY_TABLE_SUFFIXES else ''
                     raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
                                      'be either a layer table name or a ngrams index '+\
                                      f'table name{extra_msg}.')
@@ -142,9 +142,9 @@ class FromClause(Composed):
             table_suffix = table_name_parts['suffix']
             # A sanity check
             if (layer_name is None) or (table_type not in ['detached', 'fragmented', 'ngrams']):
-                if table_suffix not in ADDITIONAL_TABLE_SUFFIXES:
-                    extra_msg = f' or with a suffix from {ADDITIONAL_TABLE_SUFFIXES!r}' \
-                                 if ADDITIONAL_TABLE_SUFFIXES else ''
+                if table_suffix not in AUXILIARY_TABLE_SUFFIXES:
+                    extra_msg = f' or with a suffix from {AUXILIARY_TABLE_SUFFIXES!r}' \
+                                 if AUXILIARY_TABLE_SUFFIXES else ''
                     raise ValueError(f'(!) Unexpected table name {table!r}. Should '+\
                                      'be either a layer table name or a ngrams index '+\
                                      f'table name{extra_msg}.')

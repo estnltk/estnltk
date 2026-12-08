@@ -44,7 +44,7 @@ from estnltk.storage.postgres.sql_composition.sql_table_naming import layer_tabl
 from estnltk.storage.postgres.sql_composition.sql_table_naming import fragment_table_name
 from estnltk.storage.postgres.sql_composition.sql_table_naming import layer_ngrams_table_name
 from estnltk.storage.postgres.sql_composition.sql_table_naming import deconstruct_table_name
-from estnltk.storage.postgres.sql_composition.sql_table_naming import ADDITIONAL_TABLE_SUFFIXES
+from estnltk.storage.postgres.sql_composition.sql_table_naming import AUXILIARY_TABLE_SUFFIXES
 
 from .pg_operations import pytype2dbtype
 from .pg_operations import PG_IDENTIFIER_MAX_LEN
