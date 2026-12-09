@@ -47,6 +47,7 @@ class BertMorphTagger(Retagger):
         self,
         model_location: Optional[str] = None,
         get_top_n_predictions: int = 1,
+        gap_factor: Optional[float] = None,
         output_layer: str = 'bert_morph_tagging',
         sentences_layer: str = 'sentences',
         words_layer: str = 'words',
@@ -69,6 +70,18 @@ class BertMorphTagger(Retagger):
                 attempts to use bert_morph_tagging model from estnltk_resources. If that fails (model is 
                 missing and downloading fails), then throws an exception.
             get_top_n_predictions (int): Number of labeles predicted for each word.
+                Ignored if <code>gap_factor</code> is provided.
+            gap_factor (float, Optional):
+                If provided, then the number of output labels is not fixed, but depends on the
+                probability distribution of the labels: a label is output only if
+                <code>probability(label) / probability(best_label) >= gap_factor</code>.
+                Must be a number in range (0.0, 1.0]. The label with the highest probability is
+                always output. Larger values give fewer labels: <code>gap_factor=1.0</code> outputs
+                only the best label (plus labels that tie with it), and values close to 0.0 output
+                (nearly) all labels. For example, <code>gap_factor=0.1</code> outputs all labels
+                that are at most 10 times less probable than the best label.
+                If set, then <code>get_top_n_predictions</code> is disabled. Defaults to None
+                (not used: a fixed number of labels, <code>get_top_n_predictions</code>, is output).
             output_layer (str): 
                 Name of the output morphological annotations layer. Defaults to 'bert_morph_tagging'. 
                 Note: if <code>disambiguate==True</code>, then this must be name a Vabamorf-based morph 
@@ -116,10 +129,21 @@ class BertMorphTagger(Retagger):
         """
 
         # Configuration parameters
-        self.conf_param = ('model_location', 'get_top_n_predictions', 'bert_tokenizer', 'bert_morph_tagging', 'id2label', \
+        self.conf_param = ('model_location', 'get_top_n_predictions', 'gap_factor', 'bert_tokenizer', 'bert_morph_tagging', 'id2label', \
                            'token_level', 'split_pos_form', 'disambiguate', 'sentences_layer', 'words_layer', 'output_layer', \
                            'input_layers', 'output_attributes', 'sentence_batch_size', 'device', '_bert_tokens_rewriter', \
                            'correct_verb_annotation', 'change_to_bert_form', 'post_disambiguator')
+
+        # Validate gap_factor before loading the model
+        if gap_factor is not None:
+            if not isinstance(gap_factor, (int, float)) or not (0.0 < gap_factor <= 1.0):
+                raise ValueError( ('(!) Unexpected gap_factor={!r}. Expected a number in range '+\
+                                   '(0.0, 1.0] or None.').format(gap_factor) )
+            gap_factor = float(gap_factor)
+            if get_top_n_predictions != 1:
+                warnings.warn( f'(!) Parameter get_top_n_predictions=={get_top_n_predictions} has no '+\
+                               f'effect because gap_factor=={gap_factor} is set. The number of output '+\
+                                'labels is decided by gap_factor.' )
 
         # Validate the optional post disambiguator before loading the model, so that a
         # misconfigured post_disambiguator does not cost a model download/load first
@@ -163,6 +187,7 @@ class BertMorphTagger(Retagger):
             raise ValueError(f'(!) Unexpected sentence_batch_size={sentence_batch_size}. Expected an integer >= 50.')
         self.sentence_batch_size = sentence_batch_size
         self.get_top_n_predictions = get_top_n_predictions
+        self.gap_factor = gap_factor
         self.bert_tokenizer = AutoTokenizer.from_pretrained(self.model_location, **tokenizer_kwargs )
         self.bert_morph_tagging = AutoModelForTokenClassification.from_pretrained(self.model_location,
                                                                         output_attentions = False,
@@ -188,10 +213,6 @@ class BertMorphTagger(Retagger):
             if self.token_level:
                 raise Exception( ('(!) Cannot use BertMorphTagger as a disambiguator (disambiguate==True) if '+\
                                   'token_level==True.') )
-            if self.get_top_n_predictions > 1:
-                warnings.warn( f'(!) Parameter get_top_n_predictions=={self.get_top_n_predictions} has no effect '+\
-                                'during retagging/disambiguation (disambiguate==True). Only the label with the '+\
-                                'highest probability is used in the disambiguation.' )
             # Add output_layer as an expected input layer that needs to be disambiguated
             self.input_layers.append( self.output_layer )
         self.output_attributes = ['bert_tokens', 'form', 'partofspeech', 'probability'] if self.split_pos_form else ['bert_tokens', 'morph_label', 'probability']
@@ -224,9 +245,10 @@ class BertMorphTagger(Retagger):
         self.post_disambiguator = post_disambiguator
 
 
-    def _get_bert_morph_tagging_label_predictions(self, 
-                                                  input_str:str, 
-                                                  get_top_n_predictions:int = 1):
+    def _get_bert_morph_tagging_label_predictions(self,
+                                                  input_str:str,
+                                                  get_top_n_predictions:int = 1,
+                                                  gap_factor:Optional[float] = None):
         """
         Applies Bert on the given input string and returns Bert's tokens,
         token indexes, and top N predicted labels for each token. \n
@@ -234,7 +256,11 @@ class BertMorphTagger(Retagger):
 
         Args:
             input_str (str): The input string to be processed.
-            top_n (int): Number of top predictions to return for each token.
+            get_top_n_predictions (int): Number of top predictions to return for each token.
+                Ignored if gap_factor is not None.
+            gap_factor (float, Optional): If not None, then returns, for each token, all labels
+                for which <code>probability(label) / probability(best_label) >= gap_factor</code>
+                (in descending order of probability). The number of returned labels varies by token.
 
         Returns:
             List[dict]: Each token's top N predictions with their probabilities.
@@ -258,7 +284,14 @@ class BertMorphTagger(Retagger):
 
         for i, token_data in enumerate(tokens):
             token_probs = probs[i]  # Probabilities for the current token
-            top_n_indices = torch.topk(token_probs, get_top_n_predictions).indices  # Top N label indices
+            if gap_factor is not None:
+                # Variable number of labels: keep labels whose probability relative
+                # to the best label's probability is at least gap_factor
+                sorted_probs, sorted_indices = torch.sort(token_probs, descending=True)
+                n_labels = _count_labels_within_gap_factor(sorted_probs.tolist(), gap_factor)
+                top_n_indices = sorted_indices[:n_labels]
+            else:
+                top_n_indices = torch.topk(token_probs, get_top_n_predictions).indices  # Top N label indices
             top_n_labels = [self.id2label[idx.item()] for idx in top_n_indices]  # Convert indices to labels
             top_n_probs = [round(token_probs[idx].item(), 5) for idx in top_n_indices]  # Get probabilities for top N labels
 
@@ -364,7 +397,9 @@ class BertMorphTagger(Retagger):
                     morph_layer.add_annotation(span, **annotation2)
 
                 # Get predictions for the sentence
-                top_n_predictions = self._get_bert_morph_tagging_label_predictions(sent_chunk, self.get_top_n_predictions) 
+                top_n_predictions = self._get_bert_morph_tagging_label_predictions(sent_chunk,
+                                                                                   self.get_top_n_predictions,
+                                                                                   gap_factor=self.gap_factor)
 
                 # Collect token level annotations (a label for each token)
                 for token_data in top_n_predictions:
@@ -455,38 +490,72 @@ class BertMorphTagger(Retagger):
         # Disambiguate input_morph_analysis_layer
         assert len(morph_layer) == len(disamb_layer)
         for original_word, disamb_word in zip(morph_layer, disamb_layer):
-            disamb_pos  = disamb_word.annotations[0]['partofspeech']
-            disamb_form = disamb_word.annotations[0]['form']
             # Filter annotations of the original morph layer: keep only those
             # annotations that are matching with the disambiguated annotation
             # (note: there can be multiple suitable annotations due to lemma 
-            #  ambiguities)
-
-            if self.correct_verb_annotation:
-                # collects pos to check if there is pos multiplicity
-                original_pos = [ann['partofspeech'] for ann in original_word.annotations]
-
+            #  ambiguities or due to the get_top_n_predictions and gap_factor
+            #  settings; in case of multiple annotations, all will be kept)
             keep_annotations = []
-            for annotation in original_word.annotations:
-                if annotation['partofspeech'] == disamb_pos and annotation['form'] == disamb_form:
-                    # initial strict comparison
-                    keep_annotations.append(annotation)
-                elif self.correct_verb_annotation and original_pos.count(disamb_pos) == 1 and disamb_pos == "V" and annotation['partofspeech'] == disamb_pos and annotation['form'] == disamb_form.replace("neg", "").strip():
-                    # if we get here: we want to choose vabamorf based on Bert verb pos prediction and there is no verb multiplicity in vabamorf, Bert predicted verb, annotation is verb and form matches (with 'neg' removed)
-                    if self.change_to_bert_form:
-                        # change form to Bert predicted form aka add "neg" to original annotation form 
-                        annotation['form'] = disamb_form
-                        keep_annotations.append(annotation)
-                    else: 
-                        # keep original vabamorf annotation
-                        keep_annotations.append(annotation)
-                    
+            kept_annotations_ids = set()
+            for disamb_annotation in disamb_word.annotations:
+                disamb_pos  = disamb_annotation['partofspeech']
+                disamb_form = disamb_annotation['form']
+                if self.correct_verb_annotation:
+                    # collects pos to check if there is pos multiplicity
+                    original_pos = [ann['partofspeech'] for ann in original_word.annotations]
+                for aid, annotation in enumerate( original_word.annotations ):
+                    if annotation['partofspeech'] == disamb_pos and annotation['form'] == disamb_form:
+                        # initial strict comparison
+                        if aid not in kept_annotations_ids:
+                            keep_annotations.append(annotation)
+                            kept_annotations_ids.add(aid)
+                    elif self.correct_verb_annotation and original_pos.count(disamb_pos) == 1 and disamb_pos == "V" and annotation['partofspeech'] == disamb_pos and annotation['form'] == disamb_form.replace("neg", "").strip():
+                        # if we get here: we want to choose vabamorf based on Bert verb pos prediction and there is no verb multiplicity in vabamorf, Bert predicted verb, annotation is verb and form matches (with 'neg' removed)
+                        if self.change_to_bert_form:
+                            # change form to Bert predicted form aka add "neg" to original annotation form 
+                            if aid not in kept_annotations_ids:
+                                annotation['form'] = disamb_form
+                                keep_annotations.append(annotation)
+                                kept_annotations_ids.add(aid)
+                        else: 
+                            if aid not in kept_annotations_ids:
+                                # keep original vabamorf annotation
+                                keep_annotations.append(annotation)
+                                kept_annotations_ids.add(aid)
             if len(keep_annotations) > 0:
                 # Only disambiguate if there is at least one annotation left
                 # (can't leave a word without any annotations)
                 original_word.clear_annotations()
                 for annotation in keep_annotations:
                     original_word.add_annotation( annotation )
+
+
+def _count_labels_within_gap_factor(sorted_probs:List[float], gap_factor:float) -> int:
+    '''Given label probabilities sorted in descending order, returns the number of
+    leading labels for which <code>prob / best_prob >= gap_factor</code>.
+    At least one label (the best one) is always counted.
+
+    Args:
+        sorted_probs (List[float]): Label probabilities in descending order.
+        gap_factor (float): Relative probability threshold in range (0.0, 1.0].
+
+    Returns:
+        int: Number of labels to output.
+    '''
+    if len(sorted_probs) == 0:
+        return 0
+    best_prob = sorted_probs[0]
+    if best_prob <= 0.0:
+        # Degenerate case (should not happen with softmax): output only the best label
+        return 1
+    count = 1
+    for prob in sorted_probs[1:]:
+        if prob / best_prob >= gap_factor:
+            count += 1
+        else:
+            # Probabilities are sorted, so no further label can pass the threshold
+            break
+    return count
 
 
 def convert_bert_labels_to_vabamorf(predictions:List[dict]):

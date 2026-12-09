@@ -169,6 +169,40 @@ def test_bert_morph_v2_out_of_the_box():
                     reason="package transformers is required for this test")
 @pytest.mark.skipif(not is_package_available("torch"),
                     reason="package pytorch is required for this test")
+@pytest.mark.skipif(BERTMORPH_V2_PATH is None,
+                    reason="BertMorphTagger's model v2 location not known. "+\
+                           "Use estnltk.download('bert_morph_v2') to get the missing resources.")
+def test_bert_morph_v2_with_gap_factor():
+    # Test BertMorphTagger v2 with the gap_factor parameter: in case of high ambiguity, 
+    # the tagger outputs multiple analyses per word
+    from estnltk_neural.taggers import BertMorphTagger
+    bert_morph_tagger_v2 = BertMorphTagger(model_location=BERTMORPH_V2_PATH, gap_factor=0.25)
+    text = Text("Üks kärbes hulbib mees ja naeris teeb Trumpile jälle head lobi.").tag_layer(['words', 'sentences'])
+    bert_morph_tagger_v2.tag(text)
+    output_layer = bert_morph_tagger_v2.output_layer
+    #from pprint import pprint
+    #pprint(_extract_word_partofspeech_and_form(text[output_layer]) )
+    results = _extract_word_partofspeech_and_form(text[output_layer], add_probs=False)
+    assert results == \
+        [{'form': 'sg n', 'partofspeech': 'P', 'word': 'Üks'},
+         {'form': 'sg n', 'partofspeech': 'N', 'word': 'Üks'},
+         {'form': 'sg n', 'partofspeech': 'S', 'word': 'kärbes'},
+         {'form': 'b', 'partofspeech': 'V', 'word': 'hulbib'},
+         {'form': 'sg n', 'partofspeech': 'S', 'word': 'mees'},
+         {'form': 'sg in', 'partofspeech': 'S', 'word': 'mees'},
+         {'form': '', 'partofspeech': 'J', 'word': 'ja'},
+         {'form': 'sg n', 'partofspeech': 'S', 'word': 'naeris'},
+         {'form': 'b', 'partofspeech': 'V', 'word': 'teeb'},
+         {'form': 'sg all', 'partofspeech': 'H', 'word': 'Trumpile'},
+         {'form': '', 'partofspeech': 'D', 'word': 'jälle'},
+         {'form': 'sg p', 'partofspeech': 'A', 'word': 'head'},
+         {'form': 'sg p', 'partofspeech': 'S', 'word': 'lobi'},
+         {'form': '', 'partofspeech': 'Z', 'word': '.'}]
+
+@pytest.mark.skipif(not is_package_available("transformers"),
+                    reason="package transformers is required for this test")
+@pytest.mark.skipif(not is_package_available("torch"),
+                    reason="package pytorch is required for this test")
 @pytest.mark.skipif(BERTMORPH_V1_PATH is None and BERTMORPH_V2_PATH is None,
                     reason="BertMorphTagger's model location not known. "+\
                            "Use estnltk.download('bert_morph_tagging') to get the missing resources.")
