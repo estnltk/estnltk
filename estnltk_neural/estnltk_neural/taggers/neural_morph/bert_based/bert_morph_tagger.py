@@ -641,10 +641,18 @@ def rewriter_decorator_BERT(text_obj, word_index, span):
 
 def rewriter_decorator_Vabamorf(text_obj, word_index, span):
     """
-    Decorator function for <code>BertTokens2WordsRewriter</code>. \n
-    Aggregates the <code>form</code>, <code>partofspeech</code> and <code>probabilities</code> from <code>shared_bert_tokens</code>, finds the most
-    common top-1 label, and retrieves the top N labels and their probabilities from the
-    first token that contains this top-1 label.
+    Decorator function for <code>BertTokens2WordsRewriter</code>. \n 
+    Aggregates the <code>form</code>, <code>partofspeech</code> and <code>probabilities</code> 
+    from <code>shared_bert_tokens</code>, finds the most common top-1 label, and retrieves the 
+    top N labels and their probabilities from the first token that contains this top-1 label. 
+
+    TODO: actually, rather than finding the most common top-1 label of each BERT token, 
+    this function finds the most common label among all labels listed under each BERT token 
+    (each token can have multiple labels due to the parameters <code>get_top_n_predictions</code> 
+    and <code>gap_factor</code>), and only then retrieves the top N labels and their probabilities 
+    from the first token that contains this most common label. 
+    It needs more closer examination and testing, which approach is the best one. Note that this 
+    can highly affect the analysis of compound words. 
 
     Args:
         text_obj: EstNLTK Text object.
