@@ -1,6 +1,7 @@
 #
 #  Provides Vabamorf-based morphological analysis with Bert-based disambiguation. 
 #
+from typing import Optional
 import warnings
 
 from estnltk import Text
@@ -33,7 +34,7 @@ class VabamorfWithBertTagger(Tagger):
     propername = True, but parameters slang_lex, compound, phonetic, stem can be changed. 
     """
 
-    conf_param = ['use_postanalysis', 'vabamorf', 'post_morph', 'bert_disamb', 'output_layer', 'slang_lex', "compound",
+    conf_param = ['use_postanalysis', 'vabamorf', 'post_morph', 'bert_disamb', 'gap_factor', 'output_layer', 'slang_lex', "compound",
                   "phonetic", "stem", 'device', 'vm_instance', 'input_layers', 'correct_verb_annotation', 'change_to_bert_form',
                   'post_disambiguator']
     output_layer = 'morph_analysis'
@@ -53,6 +54,7 @@ class VabamorfWithBertTagger(Tagger):
                  device:str = 'cpu', # for gpu - 'cuda'
                  correct_verb_annotation: bool = True,
                  change_to_bert_form: bool = True,
+                 gap_factor: Optional[float] = None,
                  post_disambiguator: 'Retagger' = None):
         """Initialize VabamorfWithBertTagger class.
         
@@ -119,6 +121,23 @@ class VabamorfWithBertTagger(Tagger):
             include "neg" if change_to_bert_form=True. This is tested on UD treebank
             2.18 where out of 1945 words (with no verb multiplicity) 91.98% matched
             UD annotation if "neg" was exluded from Bert prediction.
+        gap_factor (float, Optional):
+            If provided, then the number of output analyses is not fixed, but depends 
+            on the probability distribution of the analyses: an analysis is output only if 
+            <code>probability(analysis) / probability(best_analysis) >= gap_factor</code>.
+            <code>gap_factor</code> must be a number in range (0.0, 1.0]. 
+            Use this setting to leave low probability analyses ambiguous in the output. 
+            Larger values give fewer analyses: <code>gap_factor=1.0</code> outputs only 
+            the highest probability analysis (plus analyses that tie with it), and values 
+            close to 0.0 output (nearly) all analyses. For example, <code>gap_factor=0.1
+            </code> outputs all analyses that are at most 10 times less probable than the 
+            best analysis, and <code>gap_factor=0.5</code> outputs all analyses that are 
+            at least half as probable as the best analysis. 
+            Defaults to None.
+            Be aware: even if the <code>gap_factor</code> is not set, there can be lemma 
+            ambiguities in the output, which cannot be resolved with the current BERT- 
+            based disambiguation (e.g. the ambiguity of the word 'teod' between lemmas 
+            'tegu' and 'tigu').
         post_disambiguator (Retagger, default: None)
             An estnltk.taggers.Retagger that refines Bert's predictions. It is passed
             on to the BertMorphTagger created by this tagger, and applied to Bert's
@@ -187,6 +206,7 @@ class VabamorfWithBertTagger(Tagger):
                 stacklevel=2
             )
         self.post_disambiguator = post_disambiguator
+        self.gap_factor = gap_factor
         self.bert_disamb = BertMorphTagger(output_layer=self.output_layer,
                                            words_layer=self.input_layers[0],
                                            sentences_layer=self.input_layers[1],
@@ -194,7 +214,8 @@ class VabamorfWithBertTagger(Tagger):
                                            device=self.device,
                                            correct_verb_annotation=self.correct_verb_annotation,
                                            change_to_bert_form=self.change_to_bert_form,
-                                           post_disambiguator=self.post_disambiguator,)
+                                           post_disambiguator=self.post_disambiguator,
+                                           gap_factor=self.gap_factor)
 
 
     def _make_layer_template(self):

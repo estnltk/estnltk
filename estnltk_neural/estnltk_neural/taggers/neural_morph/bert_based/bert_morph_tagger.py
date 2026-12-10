@@ -79,7 +79,8 @@ class BertMorphTagger(Retagger):
                 always output. Larger values give fewer labels: <code>gap_factor=1.0</code> outputs
                 only the best label (plus labels that tie with it), and values close to 0.0 output
                 (nearly) all labels. For example, <code>gap_factor=0.1</code> outputs all labels
-                that are at most 10 times less probable than the best label.
+                that are at most 10 times less probable than the best label, and <code>gap_factor=0.5
+                </code> outputs all labels that are at least half as probable as the best label. 
                 If set, then <code>get_top_n_predictions</code> is disabled. Defaults to None
                 (not used: a fixed number of labels, <code>get_top_n_predictions</code>, is output).
             output_layer (str): 

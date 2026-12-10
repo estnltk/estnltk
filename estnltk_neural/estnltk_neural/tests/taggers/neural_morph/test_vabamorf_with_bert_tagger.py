@@ -73,3 +73,35 @@ def test_vabamorf_with_bert_morph_v2_out_of_the_box():
     assert expected_records == results_dict
 
 
+@pytest.mark.skipif(not is_package_available("transformers"),
+                    reason="package transformers is required for this test")
+@pytest.mark.skipif(not is_package_available("torch"),
+                    reason="package pytorch is required for this test")
+@pytest.mark.skipif(BERTMORPH_V2_PATH is None,
+                    reason="VabamorfWithBertTagger's model location not known. "+\
+                           "Use estnltk.download('bert_morph_v2') to get the missing resources.")
+def test_vabamorf_with_bert_morph_v2_with_gap_factor():
+    # Test BertMorphTagger v2 with gap_factor parameter (leave low probability analyses ambiguous)
+    from estnltk_neural.taggers import VabamorfWithBertTagger
+    # set gap_factor: output all analyses that are at most 10 times less probable than the best analysis
+    vm_bert_morph_tagger_v2 = VabamorfWithBertTagger(gap_factor=0.1)
+    text = Text("Üks kärbes hulbib mees ja naeris tee sees.")
+    text = text.tag_layer(['compound_tokens', 'words', 'sentences'])
+    vm_bert_morph_tagger_v2.tag(text)
+    output_layer = vm_bert_morph_tagger_v2.output_layer
+    assert output_layer in text.layers
+    results_dict = layer_to_records( text[output_layer] )
+    _sort_morph_analysis_records( results_dict )
+    # Check results
+    assert results_dict == \
+        [[{'normalized_text': 'Üks', 'lemma': 'üks', 'root': 'üks', 'root_tokens': ['üks'], 'ending': '0', 'clitic': '', 'form': 'sg n', 'partofspeech': 'N', 'start': 0, 'end': 3}, 
+          {'normalized_text': 'Üks', 'lemma': 'üks', 'root': 'üks', 'root_tokens': ['üks'], 'ending': '0', 'clitic': '', 'form': 'sg n', 'partofspeech': 'P', 'start': 0, 'end': 3}], 
+         [{'normalized_text': 'kärbes', 'lemma': 'kärbes', 'root': 'kärbes', 'root_tokens': ['kärbes'], 'ending': '0', 'clitic': '', 'form': 'sg n', 'partofspeech': 'S', 'start': 4, 'end': 10}], 
+         [{'normalized_text': 'hulbib', 'lemma': 'hulpima', 'root': 'hulpi', 'root_tokens': ['hulpi'], 'ending': 'b', 'clitic': '', 'form': 'b', 'partofspeech': 'V', 'start': 11, 'end': 17}], 
+         [{'normalized_text': 'mees', 'lemma': 'mees', 'root': 'mees', 'root_tokens': ['mees'], 'ending': '0', 'clitic': '', 'form': 'sg n', 'partofspeech': 'S', 'start': 18, 'end': 22},
+          {'normalized_text': 'mees', 'lemma': 'mesi', 'root': 'mesi', 'root_tokens': ['mesi'], 'ending': 's', 'clitic': '', 'form': 'sg in', 'partofspeech': 'S', 'start': 18, 'end': 22}], 
+         [{'normalized_text': 'ja', 'lemma': 'ja', 'root': 'ja', 'root_tokens': ['ja'], 'ending': '0', 'clitic': '', 'form': '', 'partofspeech': 'J', 'start': 23, 'end': 25}], 
+         [{'normalized_text': 'naeris', 'lemma': 'naerma', 'root': 'naer', 'root_tokens': ['naer'], 'ending': 'is', 'clitic': '', 'form': 's', 'partofspeech': 'V', 'start': 26, 'end': 32}], 
+         [{'normalized_text': 'tee', 'lemma': 'tee', 'root': 'tee', 'root_tokens': ['tee'], 'ending': '0', 'clitic': '', 'form': 'sg g', 'partofspeech': 'S', 'start': 33, 'end': 36}], 
+         [{'normalized_text': 'sees', 'lemma': 'sees', 'root': 'sees', 'root_tokens': ['sees'], 'ending': '0', 'clitic': '', 'form': '', 'partofspeech': 'K', 'start': 37, 'end': 41}], 
+         [{'normalized_text': '.', 'lemma': '.', 'root': '.', 'root_tokens': ['.'], 'ending': '', 'clitic': '', 'form': '', 'partofspeech': 'Z', 'start': 41, 'end': 42}]]
