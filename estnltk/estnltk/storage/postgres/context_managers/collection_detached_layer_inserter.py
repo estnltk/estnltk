@@ -9,6 +9,7 @@ from estnltk_core import RelationLayer
 from estnltk.storage import postgres as pg
 from estnltk.storage.postgres import BufferedTableInsert
 from estnltk.storage.postgres.pg_operations import layer_table_identifier
+from estnltk.storage.postgres.pg_operations import retagged_layer_table_identifier
 
 
 class CollectionDetachedLayerInserter(object):
@@ -17,7 +18,7 @@ class CollectionDetachedLayerInserter(object):
 
     def __init__(self, collection, layer_name, extra_columns=[], 
                  buffer_size=10000, query_length_limit=5000000,
-                 sparse=False):
+                 sparse=False, retagged=False):
         """Initializes context manager for detached layer insertions.
         
         Parameters:
@@ -41,6 +42,13 @@ class CollectionDetachedLayerInserter(object):
             Whether the layer table is created as a sparse tabel which means
             that empty layers are not stored in the table.
             Note: collection version >= 3.0 is required for sparse tables.
+            (Default: False)
+        :param retagged: bool
+            Whether the layer table is created as a retagged layer tabel. 
+            During the retagging, layer data will be written into a new temporary 
+            table, and after the retagging has been completed, the temporary table 
+            will be swaped with the main layer table. 
+            (Default: False)
         """
         if collection is None or (isinstance(collection, pg.PgCollection) and not collection.exists()):
             raise pg.PgCollectionException("collection does not exist, can't create inserter")
@@ -54,12 +62,20 @@ class CollectionDetachedLayerInserter(object):
         if extra_columns:
             self.extra_columns = extra_columns
             self.columns.extend( extra_columns )
-        self.layer_table_identifier = layer_table_identifier(self.collection.storage, self.collection.name, layer_name)
+        if not retagged:
+            # original layer
+            self.layer_table_identifier = \
+                layer_table_identifier(self.collection.storage, self.collection.name, layer_name)
+        else:
+            # layer is being retagged
+            self.layer_table_identifier = \
+                retagged_layer_table_identifier(self.collection.storage, self.collection.name, layer_name)
         self.layer_name = layer_name
         self.buffer_size = buffer_size
         self.query_length_limit = query_length_limit
         self.buffered_inserter = None
         self.sparse_insert = sparse
+        self.retagged = retagged
         self.insert_counter = 0
         self.sparse_insert_counter = 0
         self.sparse_insert_extra_data_losses = 0
