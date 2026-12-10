@@ -307,7 +307,7 @@ def layer_table_exists(storage, collection_name, layer_name, layer_type='detache
         raise NotImplementedError( error_msg )
 
 
-def layer_ngrams_table_table_exists(storage, collection_name, layer_name, omit_commit: bool=False, omit_rollback: bool=False):
+def layer_ngrams_table_exists(storage, collection_name, layer_name, omit_commit: bool=False, omit_rollback: bool=False):
     table_name = layer_ngrams_table_name(collection_name, layer_name)
     return table_exists(storage, table_name, omit_commit=omit_commit, omit_rollback=omit_rollback)
 

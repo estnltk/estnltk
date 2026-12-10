@@ -67,7 +67,7 @@ from .pg_operations import get_all_tables
 from .pg_operations import collection_table_exists
 from .pg_operations import structure_table_exists
 from .pg_operations import layer_table_exists
-from .pg_operations import layer_ngrams_table_table_exists
+from .pg_operations import layer_ngrams_table_exists
 from .pg_operations import retagged_layer_table_exists
 
 from .pg_operations import schema_exists

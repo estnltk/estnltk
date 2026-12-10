@@ -9,7 +9,7 @@ from estnltk.taggers import VabamorfTagger
 from estnltk.storage.postgres import PostgresStorage, layer_table_identifier
 from estnltk.storage.postgres import delete_schema, count_rows
 from estnltk.storage.postgres import drop_layer_ngrams_table
-from estnltk.storage.postgres import layer_ngrams_table_table_exists
+from estnltk.storage.postgres import layer_ngrams_table_exists
 from estnltk.storage.postgres import layer_ngrams_table_identifier
 from estnltk.storage.postgres import PgCollectionException
 from estnltk.storage.postgres.queries.layer_ngram_query import LayerNgramQuery
@@ -105,7 +105,7 @@ class TestLayerNgramIndexTable(unittest.TestCase):
         collection.delete_layer(tagger.output_layer, cascade=True)
 
         # Sanity check : the layer does not have ngram index anymore
-        self.assertFalse( layer_ngrams_table_table_exists(self.storage, collection_name, tagger.output_layer) )
+        self.assertFalse( layer_ngrams_table_exists(self.storage, collection_name, tagger.output_layer) )
         
         # Create a layer without ngram index 
         collection.create_layer(tagger=tagger)
@@ -145,13 +145,13 @@ class TestLayerNgramIndexTable(unittest.TestCase):
         tagger = VabamorfTagger(disambiguate=False, output_layer='morph_layer')
 
         # Sanity check : the table does not exist yet
-        self.assertFalse( layer_ngrams_table_table_exists(self.storage, collection_name, tagger.output_layer) )
+        self.assertFalse( layer_ngrams_table_exists(self.storage, collection_name, tagger.output_layer) )
         
         # Create layer table with a separate n-gram index table
         collection.create_layer( tagger=tagger, ngram_index={"lemma": 2, "partofspeech": 3} )
 
         # Sanity check : the table has been created
-        self.assertTrue( layer_ngrams_table_table_exists(self.storage, collection_name, tagger.output_layer) )
+        self.assertTrue( layer_ngrams_table_exists(self.storage, collection_name, tagger.output_layer) )
 
         # Validate contents of the n-grams table
         ngrams_table_content = \

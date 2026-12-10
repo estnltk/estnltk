@@ -39,7 +39,7 @@ from estnltk.storage.postgres import layer_ngrams_table_identifier
 from estnltk.storage.postgres import structure_table_exists
 from estnltk.storage.postgres import structure_table_identifier
 from estnltk.storage.postgres import table_exists
-from estnltk.storage.postgres import layer_ngrams_table_table_exists
+from estnltk.storage.postgres import layer_ngrams_table_exists
 from estnltk.storage.postgres import get_index_name_hash
 from estnltk.storage.postgres import check_layer_name
 from estnltk.storage.postgres.queries.missing_layer_query import MissingLayerQuery
@@ -2188,7 +2188,7 @@ class PgCollection:
         if not self.has_layer(layer_name):
             raise ValueError('collection does not have layer {!r}'.format(layer_name))
         else:
-            return layer_ngrams_table_table_exists(self.storage, self.name, layer_name)
+            return layer_ngrams_table_exists(self.storage, self.name, layer_name)
 
     def get_layer_names_by_type(self, layer_type:str='attached'):
         if not self.exists():
