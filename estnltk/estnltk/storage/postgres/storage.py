@@ -405,6 +405,10 @@ class PostgresStorage:
                 if v['layer_type'] in PostgresStorage.TABLED_LAYER_TYPES:
                     drop_layer_table(self, collection_name, layer, 
                                            cascade=cascade, layer_type=v['layer_type'])
+                if pg.retagged_layer_table_exists(self, collection_name, layer):
+                    pg.drop_retagged_layer_table(self, collection_name, layer)
+                if pg.layer_ngrams_table_table_exists(self, collection_name, layer):
+                    pg.drop_layer_ngrams_table(self, collection_name, layer)
             pg.drop_collection_table(self, collection_name, cascade=cascade)
             pg.drop_structure_table(self, collection_name)
         except Exception as deletion_err:

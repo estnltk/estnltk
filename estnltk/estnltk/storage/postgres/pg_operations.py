@@ -10,6 +10,7 @@ from estnltk.storage.postgres import collection_table_name
 from estnltk.storage.postgres import layer_table_name
 from estnltk.storage.postgres import fragment_table_name
 from estnltk.storage.postgres import layer_ngrams_table_name
+from estnltk.storage.postgres import retagged_layer_table_name
 
 pytype2dbtype = {
     "int": "integer",
@@ -291,6 +292,8 @@ def layer_table_identifier(storage, collection_name, layer_name, layer_type='det
 def layer_ngrams_table_identifier(storage, collection_name, layer_name):
     return table_identifier(storage, layer_ngrams_table_name(collection_name, layer_name))
 
+def retagged_layer_table_identifier(storage, collection_name, layer_name):
+    return table_identifier(storage, retagged_layer_table_name(collection_name, layer_name))
 
 
 def layer_table_exists(storage, collection_name, layer_name, layer_type='detached', omit_commit: bool=False, omit_rollback: bool=False):
@@ -308,6 +311,10 @@ def layer_ngrams_table_table_exists(storage, collection_name, layer_name, omit_c
     table_name = layer_ngrams_table_name(collection_name, layer_name)
     return table_exists(storage, table_name, omit_commit=omit_commit, omit_rollback=omit_rollback)
 
+def retagged_layer_table_exists(storage, collection_name, layer_name, omit_commit: bool=False, omit_rollback: bool=False):
+    '''Check for the existence of the retagged table. Only available if the layer is currently being retagged.'''
+    table_name = retagged_layer_table_name(collection_name, layer_name)
+    return table_exists(storage, table_name, omit_commit=omit_commit, omit_rollback=omit_rollback)
 
 def collection_table_exists(storage, collection_name, omit_commit: bool=False, omit_rollback: bool=False):
     table_name = collection_table_name(collection_name)
@@ -331,6 +338,11 @@ def drop_structure_table(storage, collection_name):
 
 def drop_layer_ngrams_table(storage, collection_name, layer_name):
     table_name = layer_ngrams_table_name(collection_name, layer_name)
+    drop_table(storage, table_name)
+
+
+def drop_retagged_layer_table(storage, collection_name, layer_name):
+    table_name = retagged_layer_table_name(collection_name, layer_name)
     drop_table(storage, table_name)
 
 

@@ -17,6 +17,11 @@ def fragment_table_name(collection_name, fragment_name):
 def layer_ngrams_table_name(collection_name, layer_name):
     return '{}__{}__ngrams'.format(collection_name, layer_name)
 
+
+def retagged_layer_table_name(collection_name, layer_name):
+    return '{}__{}__retag'.format(collection_name, layer_name)
+
+
 """
 Suffixes that are used to detect extra auxiliary tables. 
 If provided, then tables with these suffixes can be declared as required_tables 
