@@ -45,6 +45,12 @@ class PgSubCollection:
     - The overhead for each query is application-level ping time which is at least 20 msec.
     Exact trade-off is very configuration specific.
 
+    A note on unfinished iterations: if you do not finish an iteration on a large 
+    collection (e.g. stop a permutation after reading first N elements) and quit/commit 
+    (e.g. via calling storage.close()), then PostgreSQL still attempts to compute the 
+    whole query before the commit can complete, and it can appear as if the execution 
+    hangs. Therefore, you should keep track of unfinished iterators and close them via 
+    calling iterator.close() before commiting and/or closing the storage. 
 
     TODO: Complete the description
     Not secure against deleting of the collection
