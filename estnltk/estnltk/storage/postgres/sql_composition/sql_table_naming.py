@@ -6,6 +6,10 @@ def structure_table_name(collection_name):
     return collection_name + '__structure'
 
 
+def retagged_structure_table_name(collection_name):
+    return collection_name + '__retagged'
+
+
 def layer_table_name(collection_name, layer_name):
     return '{}__{}__layer'.format(collection_name, layer_name)
 
@@ -40,8 +44,8 @@ def deconstruct_table_name(table_name):
        Returns dict with the following keys:
        * 'collection' -- collection name or None (unknown structure);
        * 'type' -- table or layer type; one of the following: 
-          {None (unknown structure), 'collection', 'structure', 'detached', 
-           'fragmented', 'ngrams'}
+          {None (unknown structure), 'collection', 'structure', 
+          'retagged_structure', 'detached', 'fragmented', 'ngrams'} 
        * 'layer' -- layer name if this is a layer table or an auxiliary layer 
           table (such as layer ngrams index). Otherwise: None;
        * 'suffix' -- table name suffix;
@@ -60,6 +64,8 @@ def deconstruct_table_name(table_name):
         table_name_struct['suffix'] = table_name_parts[-1]
         if table_name_struct['suffix'] == 'structure':
             table_name_struct['type'] = table_name_struct['suffix']
+        elif table_name_struct['suffix'] == 'retagged':
+            table_name_struct['type'] = 'retagged_structure'
     elif len(table_name_parts) == 3:
         table_name_struct['collection'] = table_name_parts[0]
         table_name_struct['layer'] = table_name_parts[1]

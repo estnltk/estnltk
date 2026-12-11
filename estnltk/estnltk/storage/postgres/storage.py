@@ -410,6 +410,8 @@ class PostgresStorage:
                 if pg.layer_ngrams_table_exists(self, collection_name, layer):
                     pg.drop_layer_ngrams_table(self, collection_name, layer)
             pg.drop_collection_table(self, collection_name, cascade=cascade)
+            if pg.retagged_structure_table_exists(self, collection_name):
+                pg.drop_retagged_structure_table(self, collection_name)
             pg.drop_structure_table(self, collection_name)
         except Exception as deletion_err:
             self.conn.rollback()

@@ -6,6 +6,7 @@ import hashlib
 
 from estnltk import logger
 from estnltk.storage.postgres import structure_table_name
+from estnltk.storage.postgres import retagged_structure_table_name
 from estnltk.storage.postgres import collection_table_name
 from estnltk.storage.postgres import layer_table_name
 from estnltk.storage.postgres import fragment_table_name
@@ -278,6 +279,11 @@ def structure_table_identifier(storage, collection_name):
     return table_identifier(storage, table_name)
 
 
+def retagged_structure_table_identifier(storage, collection_name):
+    table_name = retagged_structure_table_name(collection_name)
+    return table_identifier(storage, table_name)
+
+
 def layer_table_identifier(storage, collection_name, layer_name, layer_type='detached'):
     if layer_type=='detached':
         return table_identifier(storage, layer_table_name(collection_name, layer_name))
@@ -325,6 +331,10 @@ def structure_table_exists(storage, collection_name, omit_commit: bool=False, om
     table_name = structure_table_name(collection_name)
     return table_exists(storage, table_name, omit_commit=omit_commit, omit_rollback=omit_rollback)
 
+def retagged_structure_table_exists(storage, collection_name, omit_commit: bool=False, omit_rollback: bool=False):
+    table_name = retagged_structure_table_name(collection_name)
+    return table_exists(storage, table_name, omit_commit=omit_commit, omit_rollback=omit_rollback)
+
 
 def drop_collection_table(storage, collection_name, cascade: bool = False):
     table_name = collection_table_name(collection_name)
@@ -333,6 +343,11 @@ def drop_collection_table(storage, collection_name, cascade: bool = False):
 
 def drop_structure_table(storage, collection_name):
     table_name = structure_table_name(collection_name)
+    drop_table(storage, table_name)
+
+
+def drop_retagged_structure_table(storage, collection_name):
+    table_name = retagged_structure_table_name(collection_name)
     drop_table(storage, table_name)
 
 
