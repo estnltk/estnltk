@@ -173,6 +173,8 @@ class PgSubCollectionFragments:
                                         progressbar=self.progressbar,
                                         return_index=self.return_index)
 
+    __read_fragments_cursor_counter = 0
+
     def __iter__(self):
         """
         Yields all subcollection elements ordered by the text_id 
@@ -196,7 +198,10 @@ class PgSubCollectionFragments:
             logger.debug(c.query.decode())
             total = next(c)[0]
 
-        with self.collection.storage.conn.cursor('read', withhold=True) as c:
+        self.__class__.__read_fragments_cursor_counter += 1
+        cur_name = 'layer_fragments_read_{}'.format(self.__class__.__read_fragments_cursor_counter)
+
+        with self.collection.storage.conn.cursor(cur_name, withhold=True) as c:
             c.execute(self.sql_query)
             logger.debug(c.query.decode())
             data_iterator = Progressbar(iterable=c, total=total, initial=0, progressbar_type=self.progressbar)
