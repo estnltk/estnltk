@@ -3,6 +3,7 @@ from psycopg2.extensions import STATUS_BEGIN
 
 from estnltk import logger
 from estnltk.storage.postgres import structure_table_identifier
+from estnltk.storage.postgres import retagged_structure_table_identifier
 from estnltk.storage.postgres import collection_table_name
 from estnltk.storage.postgres import pytype2dbtype
 from estnltk.storage.postgres import collection_table_identifier
@@ -41,6 +42,10 @@ class CollectionStructureBase:
             self._structure = self.load()
             self._modified = False
         return self._structure
+
+    @property
+    def collection_base_columns(self):
+        return self._base_columns
 
     def create_collection_table(self, meta_columns=None, description=None, create_index=False):
         """Creates collection table for storing Text objects with attached layers and (optional) metadata columns. 
@@ -99,6 +104,10 @@ class CollectionStructureBase:
                     # no exception, transaction in progress
                     storage.conn.commit()
 
+    # =================================================
+    #   Layer tagging (creation of new layers)         
+    # =================================================
+
     def create_layer_info_table(self):
         """Creates table which contains information about collection's layers. 
            Note that this table does not store actual layers, but only describes layers. 
@@ -134,6 +143,75 @@ class CollectionStructureBase:
         """Loads information about all layers from the layer information table."""
         raise NotImplementedError
 
-    @property
-    def collection_base_columns(self):
-        return self._base_columns
+    # =================================================
+    #   Layer retagging (changing existing layers)     
+    # =================================================
+
+    def create_retagged_layer_info_table(self):
+        """Creates table containing information about layers currently being retagged. 
+           The table is only created when layer retagging is initiated, and it can be 
+           missing or empty if no layer is currently being retagged. 
+           Note that this table does not store actual retagged layers, but only describes 
+           retagged layers and retagging status. 
+           The table contains all columns of the structure table (created via create_layer_info_table()), 
+           and the following additional columns: 
+           * 'retagger text'          -- retagger class name;
+           * 'create_index bool'      -- whether to create a layer index after the completion;
+           * 'n_blocks int, '         -- number of blocks (==workers retagging the layer). 
+                                         if n_blocks=1, then there is only one worker retagging the layer; 
+           * 'completed_blocks int[]' -- list of completed blocks; 
+           This method was added in estnltk v1.7.6, collection version 4.0.
+        """
+        raise NotImplementedError
+
+    def register_retagging(self, layer, layer_type: str, retagger_name: str, n_blocks: int=1, meta: dict = None, 
+                                 loader: str = None, is_sparse: bool = False, create_index: bool = False):
+        """Registers a retagging of an existing layer by inserting a new retagging job into the table. 
+           If retagged_layer_info_table does not exist, then creates it beforehand. 
+           Note: this method does not check that information inserted into the table is valid, the 
+           validation must be performed before the insertion.
+           This method was added in estnltk v1.7.6, collection version 4.0.
+        """
+        raise NotImplementedError
+
+    def update_retagging(self, layer_name: str, retagger_name: str, completed_block: int):
+        """Updates retagging status of an existing layer by marking a block as completed. 
+           Provides minimal validation before the data insertion:
+           a) checks that layer_name is currently being retagged by retagger_name;
+           b) checks that completed_block < n_blocks;
+           c) checks that completed_block is not in completed_blocks already;
+           This method was added in estnltk v1.7.6, collection version 4.0.
+        """
+        raise NotImplementedError
+
+    def remove_retagging(self, layer_name: str, omit_commit: bool=False):
+        """Removes layer's retagging entry from the retagged_layer_info_table. 
+           Note: this method does validate that the retagging job has been completed and that deletion 
+           is safe and reasonable. The validation must be performed before the deletion. 
+           This method was added in estnltk v1.7.6, collection version 4.0. 
+        """
+        self.collection.storage.raise_if_view_based('remove_retagging')
+        self._modified = True
+        with self.collection.storage.conn.cursor() as c:
+            try:
+                c.execute(SQL("DELETE FROM {} WHERE layer_name={};").format(
+                    retagged_structure_table_identifier(self.collection.storage, self.collection.name),
+                    Literal(layer_name)
+                ))
+            except Exception:
+                self.collection.storage.conn.rollback()
+                raise
+            finally:
+                if self.collection.storage.conn.status == STATUS_BEGIN:
+                    if not omit_commit: # commit can be omitted to avoid releasing a lock
+                        # no exception, transaction in progress
+                        self.collection.storage.conn.commit()
+                    logger.debug(c.query.decode())
+
+    def load_retagging_structure(self, update_structure:bool =False, omit_commit: bool=False, omit_rollback: bool=False):
+        """Loads information about layers currently being retagged from the retagged_layer_info_table. 
+           If retagged_layer_info_table does not exist or there are no layers currently being retagged, 
+           then returns an empty dict. 
+           This method was added in estnltk v1.7.6, collection version 4.0.
+        """
+        raise NotImplementedError
