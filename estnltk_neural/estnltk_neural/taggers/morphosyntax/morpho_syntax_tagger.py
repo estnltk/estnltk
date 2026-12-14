@@ -130,11 +130,15 @@ class MorphoSyntaxTagger(Tagger):
 
         #   Vabamorf/morph_analysis
         if self.morph_analysis_tagger : # create new morph_analysis layer 
+            if self.morph_analysis_layer in layers:
+                raise ValueError(f'(!) Given morph_analysis layer "{self.morph_analysis_layer}" already exists. Layers that exist:', layers.keys())
+            #print(f"Creating new {self.morph_analysis_layer} layer.")
             morph_analysis_layer = self.morph_analysis_tagger.make_layer( text, layers, status )
             text.add_layer(morph_analysis_layer) # if not added then morph_to_syntax_morph_retagger.make_layer raises errors in MorphExtendedTagger
         elif not self.morph_analysis_tagger and self.morph_analysis_layer not in layers:
             raise ValueError(f'(!) Given morph_analysis layer "{self.morph_analysis_layer}" does not exist. Please provide either a morph_analysis tagger or valid layer name. Layers that exist:', layers.keys())
         else:
+            #print(f"Using existing {self.morph_analysis_layer } layer.")
             morph_analysis_layer = layers[self.morph_analysis_layer]
         
         # layers should contain ideally 'tokens', 'sentences', 'words', 'compound_tokens'
@@ -148,7 +152,7 @@ class MorphoSyntaxTagger(Tagger):
         if self.use_homonym_retagger:
             self.homonym_retagger.change_layer( text, layers2, status )
 
-            # Extract correction flags and remove the extra attribute - needed because the extra attribute gives error in MorphExtendedTagger
+            # Extract correction flags and remove the extra attribute
             for span in layers2[self.morph_analysis_layer]:
                 for ann in span.annotations:
                     if 'homonym_correction' in ann:

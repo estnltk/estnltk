@@ -35,8 +35,16 @@ from estnltk_neural.taggers.neural_morph.bert_based.morph_homonyms_retagger impo
 )
 
 # Values written to the correction flag attribute.
-FLAG_CORRECTED = "corrected"
+"""
+‘agreed’ -- there were one or more existing analysis and the expert agreed with them;
+‘refined’ -- there were multiple existing analyses and the expert removed some of the analyses, but kept at least one;
+‘replaced’ -- the expert disagreed with the existing analyses, and Vabamorf’s candidate set contained the predicted analyses. The matching candidates replace the existing ones, however, the output may remain ambiguous;
+‘disagreed’ -- The expert disagreed with the existing analyses, but no Vabamorf candidate carried the predicted analyses, so the word was left unchanged;
+‘none’ -- the word is not in the homonym lexicon, or the expert returned no prediction for it. Left untouched.
+"""
 FLAG_AGREED = "agreed"
+FLAG_REFINED = "refined"
+FLAG_REPLACED = "replaced"
 FLAG_DISAGREED = "disagreed"
 FLAG_NONE = "none"
 
@@ -261,6 +269,7 @@ class VabamorfMorphHomonymsRetagger(MorphHomonymsRetagger):
 
         inspected_words = 0
         agreed_words = 0
+        refined_words = 0
         corrected_words = 0
         disagreed_words = 0
 
@@ -273,11 +282,11 @@ class VabamorfMorphHomonymsRetagger(MorphHomonymsRetagger):
 
             #compound words
             if not is_homonym:
-                s_span = (source_span.start, source_span.end)
                 # take initial non-homonyms and only if they seem to be compound words
-                if s_span in candidates_by_span and any(len(elem["root_tokens"])>=2 for elem in candidates_by_span[s_span]):
+                source_span_anns = [dict(ann) for ann in source_span.annotations]
+                if any(len(elem["root_tokens"])>=2 for elem in source_span_anns): 
                     test_again = []
-                    for elem in candidates_by_span[s_span]:
+                    for elem in source_span_anns : # source_layer[s_span]
                         if len(elem["root_tokens"]) >=2 and elem["root_tokens"] not in test_again:
                             test_again.append(elem["root_tokens"])
                     #print("testing again", test_again)
@@ -309,20 +318,29 @@ class VabamorfMorphHomonymsRetagger(MorphHomonymsRetagger):
             existing_matches = [
                 dict(ann) for ann in source_span.annotations if _matches(ann)
             ]
+
             if existing_matches:
                 # The expert confirms an analysis the word already has.
-                self._rewrite(source_layer, source_span, existing_matches, FLAG_AGREED)
-                agreed_words += 1
+                source_anns = [ dict(ann) for ann in source_span.annotations ]
+                if len(source_anns) == 1 or source_anns == existing_matches:
+                    # if there was only one annotation or all the annotations matched the predicted analysis -> agreed 
+                    self._rewrite(source_layer, source_span, existing_matches, FLAG_AGREED)
+                    agreed_words += 1
+                else:
+                    # only some of the existing matches were suitable and those were chosen -> refined 
+                    self._rewrite(source_layer, source_span, existing_matches, FLAG_REFINED)
+                    refined_words += 1
                 continue
 
             candidate_matches = [
                 dict(ann) for ann in candidates_by_span.get(key, []) if _matches(ann)
             ]
+            
             if candidate_matches:
                 # The expert disagrees with the current analysis, and Vabamorf
                 # does offer the predicted form: apply the correction.
                 self._rewrite(
-                    source_layer, source_span, candidate_matches, FLAG_CORRECTED
+                    source_layer, source_span, candidate_matches, FLAG_REPLACED
                 )
                 corrected_words += 1
                 continue
@@ -338,11 +356,13 @@ class VabamorfMorphHomonymsRetagger(MorphHomonymsRetagger):
         source_layer.meta["vabamorf_morph_homonyms_retagger"] = {
             "inspected_words": inspected_words,
             "agreed_words": agreed_words,
+            "refined_words": refined_words,
             "corrected_words": corrected_words,
             "disagreed_words": disagreed_words,
             "homonym_list_size": len(self.homonym_words),
             "output_layer": self.output_layer,
         }
+
         return source_layer
 
     def _rewrite(
@@ -365,6 +385,7 @@ class VabamorfMorphHomonymsRetagger(MorphHomonymsRetagger):
         span.clear_annotations()
         for annotation in annotations:
             span.add_annotation(annotation)
+
 
     def _copy_morph_layer(self, morph_layer: Layer) -> Layer:
         """Copy a morph layer, preserving its structure and metadata."""
@@ -423,4 +444,5 @@ class VabamorfMorphHomonymsRetagger(MorphHomonymsRetagger):
             predicted_by_span=predicted_by_span,
             candidates_by_span=candidates_by_span,
         )
+
         layers[self.output_layer] = morph_layer
