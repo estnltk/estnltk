@@ -16,6 +16,7 @@ from estnltk_core import Layer
 from estnltk_core import RelationLayer
 from estnltk_core.taggers import RelationTagger
 from estnltk_core.taggers import MultiLayerTagger
+from estnltk_core.taggers import Retagger
 from estnltk.converters import dict_to_layer
 from estnltk.converters import dict_to_text
 from estnltk.converters import layer_to_dict
@@ -42,7 +43,14 @@ from estnltk.storage.postgres import table_exists
 from estnltk.storage.postgres import layer_ngrams_table_exists
 from estnltk.storage.postgres import get_index_name_hash
 from estnltk.storage.postgres import check_layer_name
+from estnltk.storage.postgres import index_exists
+from estnltk.storage.postgres import collection_table_identifier
+from estnltk.storage.postgres import retagged_layer_table_name
+from estnltk.storage.postgres import retagged_layer_table_identifier
+from estnltk.storage.postgres import retagged_layer_table_exists
+from estnltk.storage.postgres import retagged_structure_table_identifier
 from estnltk.storage.postgres.queries.missing_layer_query import MissingLayerQuery
+from estnltk.storage.postgres.queries.missing_layer_query import MissingRetaggedLayerQuery
 from estnltk.storage.postgres.queries.slice_query import SliceQuery
 
 
@@ -59,6 +67,7 @@ class PgCollection:
     Allows to:
     * insert Text objects along with metadata and attached layers;
     * insert detached layers (incl. parallelization of layer creation via blocks);
+    * retag (change) existing detached layers (incl. parallelization via blocks);
     * query/iterate metadata of the collection;
     * query/iterate over Text objects and their layers;
     * export json layer content into a database table;
@@ -162,6 +171,36 @@ class PgCollection:
     
     Analogously to `create_layer_block()`, there is a method `create_layers_block()` 
     for tagging blocks of multiple layers. 
+
+    Retagging layers
+    ====================
+    An existing detached layer can be changed with a Retagger via the method 
+    retag_layer:
+
+            # Retag (change) an existing layer
+            assert isinstance(retagger, Retagger)
+            collection.retag_layer( retagger )
+
+    The retagged layer is written into a separate table, which replaces the 
+    old layer table once all documents have been retagged. Layers that have 
+    dependent layers (layers that use them as parent or enveloping layer) 
+    cannot be retagged. Use the parameter `sparse` to change sparsity of the 
+    layer. If the structure of the layer changes (e.g. retagger adds or 
+    removes attributes), this must be reflected in retagger.output_attributes. 
+
+    Retagging can also be parallelized via blocks. First, start the retagging 
+    (only once), and then retag blocks (each block in a separate process/
+    database connection):
+
+            collection.start_retagging( retagger, n_blocks=2 )
+            # first process
+            collection.retag_layer_block( retagger, (2, 0) )
+            # second process
+            collection.retag_layer_block( retagger, (2, 1) )
+
+    Once all blocks have been completed, the retagging is finished automatically. 
+    Use finish_retagging( layer_name ) to finish the retagging manually, and 
+    abort_retagging( layer_name ) to discard an unfinished retagging. 
 
     Single document access
     =======================
@@ -2070,6 +2109,732 @@ class PgCollection:
         
         if no_errors:
             logger.info('block {} of {!r} layers created'.format(block, tagger.output_layers))
+
+    # =================================================
+    #   Layer retagging (changing existing layers)
+    # =================================================
+    #
+    #  Retagging workflow:
+    #   1) start_retagging(...) validates conditions, registers the retagging
+    #      in the retagged structure table ({collection}__retagged), and creates
+    #      an empty retagged layer table ({collection}__{layer}__retag);
+    #   2) retag_layer_block(...) (one or more parallel workers) applies the
+    #      retagger on the old layer and writes results into the retagged
+    #      layer table. Every processed Text gets a row in the retagged layer
+    #      table (for sparse layers, empty layers are written as data = NULL);
+    #   3) finish_retagging(...) checks that all Texts have been processed,
+    #      swaps the retagged layer table with the old layer table, drops the
+    #      old table, updates the structure and (if required) creates indexes.
+    #      retag_layer_block(...) calls it automatically once it detects that
+    #      all blocks have been completed;
+    #  retag_layer(...) performs all of the steps using a single worker.
+    #  abort_retagging(...) discards a retagging in progress.
+    #
+
+    def _check_retagging_preconditions(self, retagger, method_name: str) -> str:
+        """Checks the general preconditions of retagging. Returns name of the retagged layer."""
+        if not self.exists():
+            raise PgCollectionException("collection {!r} does not exist, can't retag".format(self.name))
+        self.storage.raise_if_view_based(method_name)
+        if self._temporary or self.storage.temporary:
+            raise NotImplementedError("(!) Retagging is not supported for temporary collections / storages.")
+        if self.version < '4.0':
+            raise PgCollectionException( ("Retagging layers is not supported in collection version {!r}. "+\
+                                          "Version 4.0+ is required.").format(self.version) )
+        if not isinstance(retagger, Retagger):
+            raise TypeError("(!) Expected an instance of Retagger, not {!r}.".format(type(retagger)))
+        layer_name = retagger.output_layer
+        if layer_name not in retagger.input_layers:
+            # Retagger.change_layer(...) only passes input_layers to _change_layer(...)
+            raise ValueError( ("(!) Retagger's output_layer {!r} must also be listed among its "+\
+                               "input_layers {!r}.").format(layer_name, retagger.input_layers) )
+        return layer_name
+
+    def _validate_retaggable_layer(self, retagger, retagging_structure: dict, retagged_table_exists: bool):
+        """Validates that retagger's output layer can be retagged.
+           Uses the current (already loaded) structure, does not commit.
+        """
+        layer_name = retagger.output_layer
+        if layer_name not in self._structure:
+            raise PgCollectionException("collection {!r} does not have layer {!r}, can't retag".format(self.name, layer_name))
+        layer_type = self._structure[layer_name]['layer_type']
+        if layer_type != 'detached':
+            raise PgCollectionException( ("Cannot retag {} layer {!r}: only detached layers "+\
+                                          "can be retagged.").format(layer_type, layer_name) )
+        for input_layer in retagger.input_layers:
+            if input_layer not in self._structure:
+                raise PgCollectionException( ("Retagger's input layer {!r} is missing from this collection, "+\
+                                              "cannot apply the retagger.").format(input_layer) )
+            if input_layer != layer_name and input_layer in retagging_structure:
+                raise PgCollectionException( ("Retagger's input layer {!r} is currently being retagged. "+\
+                                              "Finish retagging of {!r} before retagging {!r}.").format(input_layer,
+                                                                                                        input_layer,
+                                                                                                        layer_name) )
+        dependents = [other for other, struct in self._structure.structure.items() if \
+                      other != layer_name and layer_name in (struct['parent'], struct['enveloping'])]
+        if dependents:
+            raise PgCollectionException( ("Cannot retag layer {!r}: there are dependent layers {!r}. "+\
+                                          "Retagging of layers with dependent layers is not supported.").format(layer_name,
+                                                                                                               dependents) )
+        if layer_name in retagging_structure:
+            raise PgCollectionException( ("Layer {!r} is already being retagged. Use retag_layer_block(...) "+\
+                                          "or retag_layer(..., mode='append') to continue the retagging, "+\
+                                          "or abort_retagging(...) to discard it.").format(layer_name) )
+        if retagged_table_exists:  # TODO: call it explicitly ?!
+            raise PgCollectionException( ("Retagged layer table of {!r} already exists although the layer is not "+\
+                                          "registered as being retagged. Use abort_retagging(...) to remove "+\
+                                          "the table.").format(layer_name) )
+
+    def _layer_template_from_structure(self, layer_name: str):
+        """Builds an empty layer template based on the information in the structure table."""
+        struct = self._structure[layer_name]
+        if struct.get('layer_template_dict') is not None:
+            # sparse layers have the full template stored
+            return dict_to_layer(struct['layer_template_dict'])
+        if struct.get('relation_layer', False):
+            kwargs = {}
+            if struct['serialisation_module'] is not None:
+                kwargs['serialisation_module'] = struct['serialisation_module']
+            return RelationLayer(name=layer_name,
+                                 span_names=struct['span_names'],
+                                 attributes=struct['attributes'],
+                                 enveloping=struct['enveloping'],
+                                 ambiguous=struct['ambiguous'],
+                                 **kwargs)
+        return Layer(name=layer_name,
+                     attributes=struct['attributes'],
+                     parent=struct['parent'],
+                     enveloping=struct['enveloping'],
+                     ambiguous=struct['ambiguous'],
+                     serialisation_module=struct['serialisation_module'])
+
+    def _make_retagged_layer_template(self, retagger):
+        """Derives a template of the retagged layer: builds templates of all retagger's input
+           layers (and their ancestors) based on the structure table, creates a mock-up Text
+           with these layer templates, and passes it through the retagger.
+           This is an approximation: it works for retaggers that set up the layer structure
+           (e.g. add / remove attributes) regardless of the content of the layer.
+        """
+        from estnltk.text import Text
+        mock_text = Text('')
+        for layer in self.dependent_layers(retagger.input_layers):
+            mock_text.add_layer( self._layer_template_from_structure(layer) )
+        try:
+            retagger.change_layer(mock_text, {layer: mock_text[layer] for layer in retagger.input_layers})
+        except Exception as template_error:
+            raise PgCollectionException( ("Unable to derive the template of the retagged layer {!r}: retagger {!r} "+\
+                                          "failed on a mock-up Text with empty layers. Please provide the template "+\
+                                          "via the layer_template argument.").format(retagger.output_layer,
+                                                                                     retagger.__class__.__name__) ) from template_error
+        return mock_text[retagger.output_layer]
+
+    def _validate_retagged_layer_template(self, retagger, layer_template):
+        """Validates the template of the retagged layer against the retagger and the old structure."""
+        layer_name = retagger.output_layer
+        if not isinstance(layer_template, (Layer, RelationLayer)):
+            raise TypeError('(!) layer_template must be an instance of Layer or RelationLayer, '+\
+                            'not {!r}'.format(type(layer_template)))
+        if layer_template.name != layer_name:
+            raise ValueError( "(!) layer_template's name {!r} differs from retagger's output_layer {!r}.".format(
+                              layer_template.name, layer_name) )
+        if tuple(layer_template.attributes) != tuple(retagger.output_attributes):
+            raise ValueError( ("(!) Attributes of the retagged layer template {!r} differ from retagger's "+\
+                               "output_attributes {!r}. If the derived template is incorrect, please provide "+\
+                               "the correct template via the layer_template argument.").format(
+                               tuple(layer_template.attributes), tuple(retagger.output_attributes)) )
+        old_struct = self._structure[layer_name]
+        is_relation_layer = isinstance(layer_template, RelationLayer)
+        if is_relation_layer != old_struct.get('relation_layer', False):
+            raise ValueError( "(!) Retagging cannot change the type of the layer {!r} (span layer vs relation layer).".format(layer_name) )
+        template_parent = layer_template.parent if isinstance(layer_template, Layer) else None
+        if template_parent != old_struct['parent'] or layer_template.enveloping != old_struct['enveloping']:
+            raise ValueError( ("(!) Retagging cannot change parent/enveloping of the layer {!r}: "+\
+                               "(parent={!r}, enveloping={!r}) in the template vs (parent={!r}, enveloping={!r}) "+\
+                               "in the collection.").format(layer_name, template_parent, layer_template.enveloping,
+                                                            old_struct['parent'], old_struct['enveloping']) )
+        if is_relation_layer and tuple(layer_template.span_names) != tuple(old_struct['span_names']):
+            raise ValueError( ("(!) Retagging cannot change span_names of the relation layer {!r}: "+\
+                               "{!r} vs {!r}.").format(layer_name, tuple(layer_template.span_names),
+                                                       tuple(old_struct['span_names'])) )
+
+    @staticmethod
+    def _retagged_structure_tuple(layer_name: str, struct: dict):
+        """Structure tuple used to check that layers created by retagger match the retagged structure."""
+        return (layer_name, tuple(struct['attributes']), struct['ambiguous'], struct['parent'],
+                struct['enveloping'],
+                tuple(struct['span_names']) if struct['span_names'] is not None else None)
+
+    @staticmethod
+    def _layer_structure_tuple(layer):
+        return (layer.name, tuple(layer.attributes), layer.ambiguous,
+                layer.parent if isinstance(layer, Layer) else None,
+                layer.enveloping,
+                tuple(layer.span_names) if isinstance(layer, RelationLayer) else None)
+
+    def _validate_retagger_against_retagging(self, retagger, retagging_struct: dict):
+        """Validates that the retagger is consistent with a registered retagging job."""
+        layer_name = retagger.output_layer
+        retagger_name = retagger.__class__.__name__
+        if retagging_struct['retagger'] != retagger_name:
+            raise PgCollectionException( ("Layer {!r} is being retagged by {!r}, not by {!r}.").format(
+                                          layer_name, retagging_struct['retagger'], retagger_name) )
+        if tuple(retagger.output_attributes) != tuple(retagging_struct['attributes']):
+            raise PgCollectionException( ("Retagger's output_attributes {!r} differ from the attributes of the "+\
+                                          "retagged layer {!r}: {!r}.").format(tuple(retagger.output_attributes),
+                                                                               layer_name,
+                                                                               tuple(retagging_struct['attributes'])) )
+
+    def _retag_texts(self, retagger, data_iterator, retagging_struct: dict, query_length_limit: int):
+        """Applies retagger on texts from data_iterator and inserts results into the retagged layer table."""
+        layer_name = retagger.output_layer
+        expected_structure = self._retagged_structure_tuple(layer_name, retagging_struct)
+        conn = self.storage.conn
+        conn.commit()
+        conn.autocommit = False
+        collection_text_id = None
+        try:
+            with CollectionDetachedLayerInserter( self, layer_name,
+                                                  query_length_limit=query_length_limit,
+                                                  sparse=retagging_struct['sparse'],
+                                                  retagged=True ) as buffered_inserter:
+                for collection_text_id, text in data_iterator:
+                    retagger.retag(text)
+                    retagged_layer = text[layer_name]
+                    # Check that the retagged layer matches the registered structure
+                    layer_structure = self._layer_structure_tuple(retagged_layer)
+                    if layer_structure != expected_structure:
+                        raise ValueError( ('(!) Mismatching layer structures: '+
+                                           'retagged structure in database: {!r} and '+
+                                           'structure created by retagger: {!r}').format(expected_structure,
+                                                                                         layer_structure) )
+                    buffered_inserter.insert(retagged_layer, collection_text_id, key=collection_text_id)
+        except Exception as retagging_error:
+            if collection_text_id is not None:
+                retagging_error_msg = ('Retagging failed at document with id {} '+\
+                                       'due to an error: {}.').format(collection_text_id, retagging_error)
+            else:
+                retagging_error_msg = 'Retagging failed due to an error: {}.'.format(retagging_error)
+            logger.error(retagging_error_msg)
+            conn.rollback()
+            raise
+        finally:
+            if conn.status == STATUS_BEGIN:
+                # no exception, transaction in progress
+                conn.commit()
+
+    def start_retagging(self, retagger, sparse=None, layer_template=None, n_blocks=None, create_index=None):
+        """Starts retagging of an existing detached layer with the given retagger.
+
+        Validates all necessary conditions, registers the retagging in the retagged
+        structure table, and creates an empty retagged layer table which will be
+        filled with retagged layers. The old layer remains intact (and usable as
+        an input) until the retagging has been finished.
+        This method should be called only once, even if the retagging is spread
+        among multiple processes/threads (like add_layer(...) is used before
+        create_layer_block(...)). Afterwards, use retag_layer_block(...) to retag
+        the layer.
+
+        Conditions:
+        * the layer must be a detached layer, it cannot have dependent layers
+          (layers that have it as a parent or enveloping layer), and it cannot be
+          already being retagged;
+        * all retagger's input layers must exist in the collection, and none of
+          them (except the retagged layer itself) can be currently retagged;
+        * the retagged layer must be among the retagger's input layers;
+
+        Note: if the layer has an ngram index, the index will be deleted once the
+        retagging is finished. An ngram index for the retagged layer must be added
+        after the retagging has been completed.
+
+        :param retagger: Retagger
+            Retagger which changes the layer retagger.output_layer.
+        :param sparse: bool
+            Whether the retagged layer will be a sparse layer.
+            If None (default), the sparsity of the old layer will be preserved.
+        :param layer_template: Union[Layer, RelationLayer]
+            Template of the retagged layer. If not provided, the template is
+            derived by applying the retagger on a mock-up Text that contains
+            templates of retagger's input layers built from the structure table.
+            Attributes of the template must match retagger.output_attributes.
+        :param n_blocks: int
+            Number of blocks into which the retagging is divided (the module
+            of blocks given to retag_layer_block(...)). If provided, block
+            modules are validated against it and completion of blocks is
+            tracked. If None (default), blocks with any module are allowed.
+        :param create_index: bool
+            Whether to create an index on the json column of the retagged layer
+            after finishing. If None (default), the index will be created if the
+            old layer has the index.
+        """
+        layer_name = self._check_retagging_preconditions(retagger, 'start_retagging')
+        if sparse is not None and not isinstance(sparse, bool):
+            raise TypeError('(!) Argument sparse should be None or a boolean.')
+        if create_index is not None and not isinstance(create_index, bool):
+            raise TypeError('(!) Argument create_index should be None or a boolean.')
+        if n_blocks is not None and not (isinstance(n_blocks, int) and n_blocks > 0):
+            raise ValueError('(!) Argument n_blocks should be None or a positive integer, not {!r}.'.format(n_blocks))
+        if self._is_empty:
+            raise PgCollectionException("can't retag layer {!r}, the collection is empty".format(layer_name))
+        # Preliminary validation (before acquiring the lock)
+        self.refresh()
+        retagging_structure = self._structure.load_retagging_structure()
+        retagged_table_exists = retagged_layer_table_exists(self.storage, self.name, layer_name)
+        self._validate_retaggable_layer(retagger, retagging_structure, retagged_table_exists)
+        old_struct = self._structure[layer_name]
+        if sparse is None:
+            sparse = old_struct.get('sparse', False)
+        # Create / validate the template
+        if layer_template is None:
+            layer_template = self._make_retagged_layer_template(retagger)
+        self._validate_retagged_layer_template(retagger, layer_template)
+        layer_table = layer_table_name(self.name, layer_name)
+        retagged_table = retagged_layer_table_name(self.name, layer_name)
+        if create_index is None:
+            index_name_base = '%s_relations' if old_struct.get('relation_layer', False) else '%s_spans'
+            create_index = index_exists(self.storage, get_index_name_hash(index_name_base % layer_table))
+        if self.has_ngram_index(layer_name):
+            logger.warning( ('Layer {!r} has an ngram index which will be deleted after the retagging '+\
+                             'has been finished. If needed, add the ngram index after the retagging '+\
+                             'has been completed.').format(layer_name) )
+        conn = self.storage.conn
+        conn.commit()
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            try:
+                # EXCLUSIVE locking -- this mode allows only reads from the table
+                # can proceed in parallel with a transaction holding this lock mode.
+                cur.execute(SQL('LOCK TABLE ONLY {} IN EXCLUSIVE MODE').format(
+                    structure_table_identifier(self.storage, self.name)))
+                # Refresh the structure & validate conditions again
+                # (in case collection has been modified by another process)
+                self.refresh(omit_commit=True, omit_rollback=True)
+                retagging_structure = \
+                    self._structure.load_retagging_structure(omit_commit=True, omit_rollback=True)
+                retagged_table_exists = retagged_layer_table_exists(self.storage, self.name, layer_name,
+                                                                    omit_commit=True, omit_rollback=True)
+                self._validate_retaggable_layer(retagger, retagging_structure, retagged_table_exists)
+                old_struct = self._structure[layer_name]
+                # Get meta columns of the old layer table (along with their types)
+                meta_columns = list(old_struct['meta'] or [])
+                meta_columns_with_types = []
+                if meta_columns:
+                    cur.execute(SQL("SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
+                                    "WHERE a.attrelid = {}::regclass AND a.attnum > 0 AND NOT a.attisdropped "
+                                    "AND a.attname = ANY({}) ORDER BY a.attnum;").format(
+                                    Literal(layer_table_identifier(self.storage, self.name, layer_name).as_string(conn)),
+                                    Literal(meta_columns)))
+                    meta_columns_with_types = cur.fetchall()
+                    assert len(meta_columns_with_types) == len(meta_columns), \
+                        '(!) Unable to find all meta columns {!r} from the layer table.'.format(meta_columns)
+                # A) register retagging in the retagged structure table
+                self._structure.register_retagging(layer_template,
+                                                   layer_type='detached',
+                                                   retagger_name=retagger.__class__.__name__,
+                                                   n_blocks=n_blocks,
+                                                   meta=meta_columns,
+                                                   is_sparse=sparse,
+                                                   create_index=create_index,
+                                                   omit_commit=True)
+                # B) create retagged layer table
+                retagged_table_id = retagged_layer_table_identifier(self.storage, self.name, layer_name)
+                columns = [SQL('id SERIAL PRIMARY KEY'), SQL('text_id int NOT NULL'), SQL('data jsonb')]
+                for col_name, col_type in meta_columns_with_types:
+                    columns.append( SQL('{} {}').format(Identifier(col_name), SQL(col_type)) )
+                cur.execute(SQL('CREATE TABLE {} ({});').format(retagged_table_id, SQL(', ').join(columns)))
+                logger.debug(cur.query.decode())
+                cur.execute(SQL("COMMENT ON TABLE {} IS {};").format(retagged_table_id,
+                    Literal('retagging of layer {!r} by {} started by {} on {}'.format(layer_name,
+                                                                                    retagger.__class__.__name__,
+                                                                                    self.storage.user,
+                                                                                    time.asctime()))))
+                # create text_id index (will be renamed when the table is swapped)
+                cur.execute(SQL("CREATE INDEX {index} ON {table} (text_id);").format(
+                    index=Identifier( get_index_name_hash('%s__text_id' % retagged_table) ),
+                    table=retagged_table_id))
+                logger.debug(cur.query.decode())
+            except Exception as retagging_start_error:
+                conn.rollback()
+                raise PgCollectionException("can't start retagging layer {!r}".format(layer_name)) from retagging_start_error
+            finally:
+                if conn.status == STATUS_BEGIN:
+                    # no exception, transaction in progress
+                    conn.commit()
+        logger.info('retagging of layer {!r} started'.format(layer_name))
+
+    def retag_layer_block(self, retagger, block, mode=None, query_length_limit=5000000, auto_finish=True):
+        """Retags a block of the layer.
+
+        Note: before retagging blocks, the retagging must be started via
+        start_retagging(...). This method can be used for parallelizing the
+        retagging: each worker retags its own block.
+        After the block has been retagged, it will be marked as completed in the
+        retagged structure table. If all blocks have been completed and all texts
+        of the collection have been retagged, finish_retagging(...) is called
+        automatically (unless auto_finish=False).
+
+        :param retagger: Retagger
+            Retagger which changes the layer retagger.output_layer. Must have
+            the same name and output_attributes as the retagger used in
+            start_retagging(...), and it must produce layers of the same structure.
+        :param block: Tuple[int, int]
+            pair of integers `(module, remainder)`. Only texts with `id % module = remainder`
+            are retagged. If n_blocks was given at start_retagging(...), then module must
+            be equal to n_blocks.
+        :param mode: str
+            * None / 'new' - retags all texts inside the block (block must not be
+                             retagged yet);
+            * 'append'     - retags only those texts of the block which have not been
+                             retagged yet (continues an interrupted block);
+        :param query_length_limit: int
+            soft approximate query length limit in unicode characters, can be exceeded
+            by the length of last buffer insert
+        :param auto_finish: bool
+            if True (default), finishes the retagging automatically if this was the
+            last block and all texts have been retagged.
+        """
+        mode = 'new' if mode is None else mode
+        if mode not in {'new', 'append'}:
+            raise ValueError(f'(!) Unexpected mode={mode!r}. Please use values "new" or "append".')
+        layer_name = self._check_retagging_preconditions(retagger, 'retag_layer_block')
+        if not (isinstance(block, (tuple, list)) and len(block) == 2 and \
+                all(isinstance(b, int) for b in block) and 0 <= block[1] < block[0]):
+            raise ValueError('(!) block must be a pair of integers (module, remainder), '+\
+                             'where 0 <= remainder < module, not {!r}.'.format(block))
+        block = tuple(block)
+        self.refresh()
+        retagging_structure = self._structure.load_retagging_structure()
+        if layer_name not in retagging_structure:
+            raise PgCollectionException( ("Layer {!r} is not being retagged. Use start_retagging(...) "+\
+                                          "before retagging blocks.").format(layer_name) )
+        if not retagged_layer_table_exists(self.storage, self.name, layer_name):
+            raise PgCollectionException( ("Retagged layer table of {!r} is missing. Use abort_retagging(...) "+\
+                                          "and start the retagging again.").format(layer_name) )
+        retagging_struct = retagging_structure[layer_name]
+        self._validate_retagger_against_retagging(retagger, retagging_struct)
+        n_blocks = retagging_struct['n_blocks']
+        if n_blocks is not None and block[0] != n_blocks:
+            raise ValueError( ("(!) Block {!r} does not match the retagging of layer {!r}, which "+\
+                               "uses n_blocks={}.").format(block, layer_name, n_blocks) )
+        for input_layer in retagger.input_layers:
+            if input_layer not in self._structure:
+                raise PgCollectionException( ("Retagger's input layer {!r} is missing from this collection, "+\
+                                              "cannot apply the retagger.").format(input_layer) )
+        block_completed = block[1] in retagging_struct['completed_blocks']
+        if block_completed and n_blocks is not None and mode == 'new':
+            raise PgCollectionException( ("Block {!r} of layer {!r} has already been retagged.").format(block, layer_name) )
+        if mode == 'new':
+            # Check that the block has not been (partially) retagged yet
+            with self.storage.conn.cursor() as cur:
+                cur.execute(SQL('SELECT EXISTS (SELECT 1 FROM {} WHERE text_id % {} = {})').format(
+                            retagged_layer_table_identifier(self.storage, self.name, layer_name),
+                            Literal(block[0]), Literal(block[1])))
+                block_started = cur.fetchone()[0]
+            self.storage.conn.commit()
+            if block_started:
+                raise PgCollectionException( ("Block {!r} of layer {!r} has already been (partially) retagged. "+\
+                                              "Use mode='append' to continue retagging of the block.").format(block, layer_name) )
+        if not (block_completed and n_blocks is not None):
+            query = pg.BlockQuery(*block)
+            if mode == 'append':
+                query &= MissingRetaggedLayerQuery(retagged_layer=layer_name)
+            data_iterator = self.select(query=query, layers=retagger.input_layers)
+            logger.info('retagging block {} of the {!r} layer'.format(block, layer_name))
+            self._retag_texts(retagger, data_iterator, retagging_struct, query_length_limit)
+            logger.info('block {} of the {!r} layer retagged'.format(block, layer_name))
+        # Mark the block as completed
+        completed_blocks = retagging_struct['completed_blocks']
+        if not block_completed:
+            try:
+                n_blocks, completed_blocks = \
+                    self._structure.update_retagging(layer_name, retagger.__class__.__name__, block[1])
+            except ValueError:
+                # The block was marked as completed by another worker in the meanwhile
+                completed_blocks = self._structure.load_retagging_structure()[layer_name]['completed_blocks']
+        # Finish automatically if all blocks are completed
+        if auto_finish:
+            if n_blocks is None or set(range(n_blocks)).issubset(set(completed_blocks)):
+                self._finish_retagging(layer_name, finish_only_if_complete=True)
+
+    def retag_layer(self, retagger, sparse=None, layer_template=None, mode=None, progressbar=None,
+                          query_length_limit=5000000):
+        """Retags an existing detached layer of this collection with the given retagger
+        (using a single worker). Starts the retagging, retags all texts and finishes
+        the retagging (swaps the retagged layer table with the old layer table).
+
+        See start_retagging(...) for conditions and details of the arguments
+        sparse and layer_template.
+
+        :param retagger: Retagger
+            Retagger which changes the layer retagger.output_layer.
+        :param sparse: bool
+            Whether the retagged layer will be a sparse layer. If None (default), the
+            sparsity of the old layer will be preserved.
+        :param layer_template: Union[Layer, RelationLayer]
+            Template of the retagged layer. If not provided, the template will be
+            derived automatically (see start_retagging(...) for details).
+        :param mode: str
+            Specifies how to handle an existing (unfinished) retagging of the layer:
+            * None / 'new' - starts a new retagging. If the layer is already being
+                             retagged, raises an exception.
+            * 'append'     - continues an unfinished retagging: retags only texts that
+                             have not been retagged yet, and finishes the retagging.
+                             Raises an exception if the layer is not being retagged.
+            * 'overwrite'  - discards an unfinished retagging (if any) and starts a new
+                             retagging;
+        :param progressbar: str
+            if 'notebook', display progressbar as a jupyter notebook widget
+            if 'unicode', use unicode (smooth blocks) to fill the progressbar
+            if 'ascii', use ASCII characters (1-9 #) to fill the progressbar
+            else disable progressbar (default)
+        :param query_length_limit: int
+            soft approximate query length limit in unicode characters, can be exceeded
+            by the length of last buffer insert
+        """
+        mode = 'new' if mode is None else mode
+        if mode not in {'new', 'append', 'overwrite'}:
+            raise ValueError(f'(!) Unexpected mode={mode!r}. Please use values "new", "append" or "overwrite".')
+        layer_name = self._check_retagging_preconditions(retagger, 'retag_layer')
+        retagging_structure = self._structure.load_retagging_structure()
+        in_progress = layer_name in retagging_structure or \
+                      retagged_layer_table_exists(self.storage, self.name, layer_name)
+        if in_progress:
+            if mode == 'new':
+                raise PgCollectionException( ("Layer {!r} is already being retagged. Use mode='append' to "+\
+                                              "continue the retagging, or mode='overwrite' to discard it "+\
+                                              "and start a new one.").format(layer_name) )
+            elif mode == 'overwrite':
+                logger.info('discarding unfinished retagging of layer {!r}'.format(layer_name))
+                self.abort_retagging(layer_name)
+                in_progress = False
+        query = None
+        if not in_progress:
+            if mode == 'append':
+                raise PgCollectionException( ("Cannot continue retagging of layer {!r}: the layer is not "+\
+                                              "being retagged.").format(layer_name) )
+            # mode == 'new': start the retagging
+            self.start_retagging(retagger, sparse=sparse, layer_template=layer_template, n_blocks=1)
+        else:
+            # mode == 'append': continue the retagging
+            if layer_name not in retagging_structure:
+                raise PgCollectionException( ("Retagged layer table of {!r} exists, but the layer is not "+\
+                                              "registered as being retagged. Use mode='overwrite' to start "+\
+                                              "a new retagging.").format(layer_name) )
+            if layer_template is not None:
+                raise ValueError("(!) layer_template cannot be changed while continuing the retagging.")
+            if sparse is not None and sparse != retagging_structure[layer_name]['sparse']:
+                raise ValueError( ("(!) sparse={!r} differs from the sparsity of the retagging in "+\
+                                   "progress ({!r}).").format(sparse, retagging_structure[layer_name]['sparse']) )
+            self._validate_retagger_against_retagging(retagger, retagging_structure[layer_name])
+            query = MissingRetaggedLayerQuery(retagged_layer=layer_name)
+        self.refresh()
+        retagging_struct = self._structure.load_retagging_structure()[layer_name]
+        data_iterator = self.select(query=query, layers=retagger.input_layers, progressbar=progressbar)
+        logger.info('retagging layer {!r}'.format(layer_name))
+        self._retag_texts(retagger, data_iterator, retagging_struct, query_length_limit)
+        if retagging_struct['n_blocks'] == 1 and 0 not in retagging_struct['completed_blocks']:
+            # Mark the (only) block as completed
+            self._structure.update_retagging(layer_name, retagger.__class__.__name__, 0)
+        self.finish_retagging(layer_name)
+
+    def finish_retagging(self, layer_name: str):
+        """Finishes retagging of the given layer.
+
+        Checks that all texts of the collection have been retagged, and then
+        swaps the retagged layer table with the old layer table (in a single
+        transaction): drops the old layer table (and its ngram index table, if
+        it exists), renames the retagged layer table, updates the structure of
+        the layer, and removes the layer from the retagged structure table.
+        If required, creates the index on the json column of the new layer table.
+
+        Note: retag_layer_block(...) calls this method automatically if it detects
+        that all blocks have been completed. Use this method if automatic finishing
+        was not possible (e.g. n_blocks was not specified, auto_finish was switched
+        off, or a worker was interrupted after it inserted all of its data).
+        """
+        self._finish_retagging(layer_name, finish_only_if_complete=False)
+
+    def _finish_retagging(self, layer_name: str, finish_only_if_complete: bool=False) -> bool:
+        """Finishes retagging of the given layer.
+           If finish_only_if_complete is set, then returns False instead of raising an
+           exception if the retagging is incomplete or has already been finished by
+           someone else. Returns True if the retagging was finished.
+        """
+        if not self.exists():
+            raise PgCollectionException("collection {!r} does not exist, can't finish retagging".format(self.name))
+        self.storage.raise_if_view_based('finish_retagging')
+        if self.version < '4.0':
+            raise PgCollectionException( ("Retagging layers is not supported in collection version {!r}. "+\
+                                          "Version 4.0+ is required.").format(self.version) )
+        layer_table = layer_table_name(self.name, layer_name)
+        layer_table_id = layer_table_identifier(self.storage, self.name, layer_name)
+        retagged_table = retagged_layer_table_name(self.name, layer_name)
+        retagged_table_id = retagged_layer_table_identifier(self.storage, self.name, layer_name)
+        schema_id = Identifier(self.storage.schema)
+        conn = self.storage.conn
+        conn.commit()
+        conn.autocommit = False
+        ngram_index_deleted = False
+        create_index = False
+        with conn.cursor() as cur:
+            try:
+                cur.execute(SQL('LOCK TABLE ONLY {} IN EXCLUSIVE MODE').format(
+                    structure_table_identifier(self.storage, self.name)))
+                self.refresh(omit_commit=True, omit_rollback=True)
+                retagging_structure = \
+                    self._structure.load_retagging_structure(omit_commit=True, omit_rollback=True)
+                retagged_table_exists = retagged_layer_table_exists(self.storage, self.name, layer_name,
+                                                                    omit_commit=True, omit_rollback=True)
+                if layer_name not in retagging_structure or not retagged_table_exists:
+                    if finish_only_if_complete and layer_name not in retagging_structure and not retagged_table_exists:
+                        # Already finished (e.g. by another worker)
+                        conn.rollback()
+                        return False
+                    if layer_name not in retagging_structure and not retagged_table_exists:
+                        raise PgCollectionException("Layer {!r} is not being retagged.".format(layer_name))
+                    elif layer_name not in retagging_structure:
+                        raise PgCollectionException( ("Layer {!r} is not registered as being retagged, "+\
+                                                      "but the retagged layer table exists. Use abort_retagging(...) "+\
+                                                      "to remove the table.").format(layer_name) )
+                    else:
+                        raise PgCollectionException( ("Retagged layer table of {!r} is missing. Use abort_retagging(...) "+\
+                                                      "and start the retagging again.").format(layer_name) )
+                if layer_name not in self._structure or self._structure[layer_name]['layer_type'] != 'detached':
+                    raise PgCollectionException( "Detached layer {!r} is missing from the collection.".format(layer_name) )
+                retagging_struct = retagging_structure[layer_name]
+                # Block insertions into the retagged table: wait until all writers have committed
+                cur.execute(SQL('LOCK TABLE ONLY {} IN EXCLUSIVE MODE').format(retagged_table_id))
+                # Check that all texts have been retagged
+                cur.execute(SQL('SELECT count(*) FROM {}').format(retagged_table_id))
+                retagged_count = cur.fetchone()[0]
+                cur.execute(SQL('SELECT count(*) FROM {}').format(collection_table_identifier(self.storage, self.name)))
+                texts_count = cur.fetchone()[0]
+                if retagged_count != texts_count:
+                    if finish_only_if_complete:
+                        conn.rollback()
+                        logger.info( ('retagging of layer {!r} cannot be finished yet: {} of {} texts '+\
+                                      'have been retagged').format(layer_name, retagged_count, texts_count) )
+                        return False
+                    raise PgCollectionException( ("Cannot finish retagging of layer {!r}: only {} of {} texts have "+\
+                                                  "been retagged. Use retag_layer_block(..., mode='append') or "+\
+                                                  "retag_layer(..., mode='append') to retag the missing texts.").format(
+                                                  layer_name, retagged_count, texts_count) )
+                if retagging_struct['sparse']:
+                    # Remove rows of empty layers
+                    cur.execute(SQL('DELETE FROM {} WHERE data IS NULL').format(retagged_table_id))
+                    logger.debug(cur.query.decode())
+                else:
+                    cur.execute(SQL('SELECT EXISTS (SELECT 1 FROM {} WHERE data IS NULL)').format(retagged_table_id))
+                    if cur.fetchone()[0]:
+                        raise PgCollectionException( ("Retagged layer table of non-sparse layer {!r} unexpectedly "+\
+                                                      "contains rows with NULL data.").format(layer_name) )
+                # Carry over values of meta columns from the old table
+                meta_columns = list(retagging_struct['meta'] or [])
+                if meta_columns:
+                    cur.execute(SQL('UPDATE {new} SET {assignments} FROM {old} WHERE {new}."text_id" = {old}."text_id"').format(
+                        new=retagged_table_id, old=layer_table_id,
+                        assignments=SQL(', ').join([SQL('{col} = {old}.{col}').format(col=Identifier(col), old=layer_table_id) \
+                                                    for col in meta_columns])))
+                    logger.debug(cur.query.decode())
+                # Find out names of the primary key index and the id sequence (old and new table)
+                def _pkey_and_sequence_names(table_id):
+                    regclass = Literal(table_id.as_string(conn))
+                    cur.execute(SQL("SELECT conname FROM pg_constraint WHERE conrelid = {}::regclass "
+                                    "AND contype = 'p'").format(regclass))
+                    pkey = cur.fetchone()
+                    cur.execute(SQL("SELECT s.relname FROM pg_class s JOIN pg_depend d ON d.objid = s.oid "
+                                    "WHERE d.refobjid = {}::regclass AND s.relkind = 'S'").format(regclass))
+                    seq = cur.fetchone()
+                    return (pkey[0] if pkey else None), (seq[0] if seq else None)
+                old_pkey, old_seq = _pkey_and_sequence_names(layer_table_id)
+                new_pkey, new_seq = _pkey_and_sequence_names(retagged_table_id)
+                # Drop the old layer table (and its ngram index table)
+                ngram_index_exists = layer_ngrams_table_exists(self.storage, self.name, layer_name,
+                                                               omit_commit=True, omit_rollback=True)
+                cur.execute(SQL('DROP TABLE {}').format(layer_table_id))
+                logger.debug(cur.query.decode())
+                if ngram_index_exists:
+                    cur.execute(SQL('DROP TABLE {}').format(layer_ngrams_table_identifier(self.storage, self.name, layer_name)))
+                    logger.debug(cur.query.decode())
+                    ngram_index_deleted = True
+                # Swap: rename the retagged table and its indexes / sequence
+                cur.execute(SQL('ALTER TABLE {} RENAME TO {}').format(retagged_table_id, Identifier(layer_table)))
+                logger.debug(cur.query.decode())
+                cur.execute(SQL('ALTER INDEX {}.{} RENAME TO {}').format(schema_id,
+                    Identifier( get_index_name_hash('%s__text_id' % retagged_table) ),
+                    Identifier( get_index_name_hash('%s__text_id' % layer_table) )))
+                if old_pkey is not None and new_pkey is not None and old_pkey != new_pkey:
+                    cur.execute(SQL('ALTER INDEX {}.{} RENAME TO {}').format(schema_id,
+                                    Identifier(new_pkey), Identifier(old_pkey)))
+                if old_seq is not None and new_seq is not None and old_seq != new_seq:
+                    cur.execute(SQL('ALTER SEQUENCE {}.{} RENAME TO {}').format(schema_id,
+                                    Identifier(new_seq), Identifier(old_seq)))
+                cur.execute(SQL("COMMENT ON TABLE {} IS {};").format(layer_table_id,
+                    Literal('created by {} on {} (retagged by {})'.format(self.storage.user, time.asctime(),
+                                                                         retagging_struct['retagger']))))
+                # Update structure of the layer & remove the retagging entry
+                cur.execute(SQL('UPDATE {structure} SET attributes = r.attributes, span_names = r.span_names, '
+                                'ambiguous = r.ambiguous, sparse = r.sparse, parent = r.parent, enveloping = r.enveloping, '
+                                'meta = r.meta, layer_type = r.layer_type, serialisation_module = r.serialisation_module, '
+                                'layer_template = r.layer_template FROM {retagged} r '
+                                'WHERE {structure}.layer_name = r.layer_name AND r.layer_name = {layer}').format(
+                                structure=structure_table_identifier(self.storage, self.name),
+                                retagged=retagged_structure_table_identifier(self.storage, self.name),
+                                layer=Literal(layer_name)))
+                logger.debug(cur.query.decode())
+                assert cur.rowcount == 1, '(!) Failed to update the structure of layer {!r}'.format(layer_name)
+                create_index = bool(retagging_struct['create_index'])
+                self._structure.remove_retagging(layer_name, omit_commit=True)
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                if conn.status == STATUS_BEGIN:
+                    # no exception, transaction in progress
+                    conn.commit()
+        self.refresh()
+        if ngram_index_deleted:
+            logger.warning( ('ngram index of the layer {!r} was deleted. If needed, add the ngram index '+\
+                             'to the retagged layer.').format(layer_name) )
+        if create_index:
+            self.create_layer_index(layer_name, index_type='data')
+        logger.info('retagging of layer {!r} finished'.format(layer_name))
+        return True
+
+    def abort_retagging(self, layer_name: str):
+        """Discards an unfinished retagging of the given layer: drops the retagged
+           layer table and removes the layer from the retagged structure table.
+           The old layer remains unchanged.
+        """
+        if not self.exists():
+            raise PgCollectionException("collection {!r} does not exist, can't abort retagging".format(self.name))
+        self.storage.raise_if_view_based('abort_retagging')
+        conn = self.storage.conn
+        conn.commit()
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            try:
+                cur.execute(SQL('LOCK TABLE ONLY {} IN EXCLUSIVE MODE').format(
+                    structure_table_identifier(self.storage, self.name)))
+                retagging_structure = \
+                    self._structure.load_retagging_structure(omit_commit=True, omit_rollback=True)
+                retagged_table_exists = retagged_layer_table_exists(self.storage, self.name, layer_name,
+                                                                    omit_commit=True, omit_rollback=True)
+                if layer_name not in retagging_structure and not retagged_table_exists:
+                    raise PgCollectionException("Layer {!r} is not being retagged.".format(layer_name))
+                if retagged_table_exists:
+                    cur.execute(SQL('DROP TABLE {}').format(
+                        retagged_layer_table_identifier(self.storage, self.name, layer_name)))
+                    logger.debug(cur.query.decode())
+                if layer_name in retagging_structure:
+                    self._structure.remove_retagging(layer_name, omit_commit=True)
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                if conn.status == STATUS_BEGIN:
+                    # no exception, transaction in progress
+                    conn.commit()
+        logger.info('retagging of layer {!r} aborted'.format(layer_name))
 
     def delete_layer(self, layer_name, cascade=False):
         # Check collection status
