@@ -158,10 +158,10 @@ class CollectionStructure(pg.CollectionStructureBase):
     #   Layer retagging (changing existing layers)     
     # =================================================
 
-    def create_retagged_layer_info_table(self):
+    def create_retagged_layer_info_table(self, omit_commit: bool=False):
         storage = self.collection.storage
         storage.raise_if_view_based('create_retagged_layer_info_table')
-        table = pg.table_identifier(storage, pg.retagged_structure_table_name(self.collection.name))
+        table = pg.retagged_structure_table_identifier(storage, self.collection.name)
         temporary = SQL('TEMPORARY') if storage.temporary else SQL('')
         with storage.conn.cursor() as c:
             try:
@@ -188,25 +188,30 @@ class CollectionStructure(pg.CollectionStructureBase):
                 raise
             finally:
                 if storage.conn.status == STATUS_BEGIN:
-                    # no exception, transaction in progress
-                    storage.conn.commit()
                     logger.debug(c.query.decode())
+                    if not omit_commit: # commit can be omitted to avoid releasing a lock
+                        # no exception, transaction in progress
+                        storage.conn.commit()
 
     def register_retagging(self, layer, layer_type: str, retagger_name: str, n_blocks: int=1, meta: dict = None, 
-                                 loader: str = None, is_sparse: bool = False, create_index: bool = False):
-        self.collection.storage.raise_if_view_based('register retagging')
-        self._modified = True
+                                 loader: str = None, is_sparse: bool = False, create_index: bool = False, 
+                                 omit_commit: bool=False):
+        storage = self.collection.storage
+        storage.raise_if_view_based('register retagging')
         # Layer's sparsity attributes
         if not isinstance(is_sparse, bool):
             raise TypeError('(!) Argument is_sparse should be a boolean.')
         if not isinstance(create_index, bool):
             raise TypeError('(!) Argument create_index should be a boolean.')
-        if layer_type == 'attached':
-            # an attached layer cannot be retagged
-            raise ValueError(f'(!) Attached layer {layer.name!r} cannot be retagged. '+\
-                              'Only layers with separate tables can be retagged. ')
+        if layer_type != 'detached':
+            # attached or fragmented layers cannot be retagged
+            raise ValueError(f'(!) {layer_type.capitalize()} layer {layer.name!r} cannot be retagged. '+\
+                              'Only detached layers can be retagged. ')
         # Check existence of the layer
-        if self.collection.layers is not None and layer.name not in self.collection.layers:
+        # (note: avoid reloading the structure, as it would make a commit and release locks)
+        current_structure = self._structure if self._structure is not None and not self._modified else \
+                            self.load(omit_commit=omit_commit, omit_rollback=omit_commit)
+        if current_structure is not None and layer.name not in current_structure:
             raise pg.PgCollectionException(f"The layer {layer.name!r} does not exist. Cannot register retagging.")
         layer_template_json = None
         if is_sparse:
@@ -223,22 +228,23 @@ class CollectionStructure(pg.CollectionStructureBase):
             raise ValueError('(!) Unexpectedly relation layer {!r} has no named spans'.format(layer.name))
         span_names = list(layer.span_names) if isinstance(layer, RelationLayer) else None
         # Retagging properties
-        if not isinstance(retagger_name, str) and len(retagger_name) > 0:
-            raise TypeError('(!) Argument retagger_name must be non-empty a string.')
-        assert isinstance(n_blocks, int) and n_blocks > 0, \
-            f'(!) Parameter n_blocks must be a positive integer.'
-        if not pg.retagged_structure_table_exists(self.collection.storage, self.collection.name):
+        if not isinstance(retagger_name, str) or len(retagger_name) == 0:
+            raise TypeError('(!) Argument retagger_name must be a non-empty string.')
+        assert n_blocks is None or (isinstance(n_blocks, int) and n_blocks > 0), \
+            f'(!) Parameter n_blocks must be None or a positive integer.'
+        if not pg.retagged_structure_table_exists(storage, self.collection.name, 
+                                                  omit_commit=omit_commit, omit_rollback=omit_commit):
             # Create a new retagged structure table
-            self.create_retagged_layer_info_table()
+            self.create_retagged_layer_info_table(omit_commit=omit_commit)
         # Insert retaggable layer
-        with self.collection.storage.conn.cursor() as c:
+        with storage.conn.cursor() as c:
             try:
                 # Attribute parent is not available for RelationLayer
                 parent = layer.parent if isinstance(layer, Layer) else None
                 c.execute(SQL("INSERT INTO {} (layer_name, attributes, span_names, ambiguous, sparse, parent, enveloping, meta, "
-                              "layer_type, serialisation_module, layer_template, retagger, create_index, n_blocks, completed_blocks)"
-                              "VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {});").format(
-                    pg.retagged_structure_table_name(self.collection.storage, self.collection.name),
+                              "layer_type, serialisation_module, layer_template, retagger, create_index, n_blocks, completed_blocks) "
+                              "VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {});").format(
+                    pg.retagged_structure_table_identifier(storage, self.collection.name),
                     Literal(layer.name),
                     Literal(list(layer.attributes)),
                     Literal(span_names),
@@ -253,66 +259,81 @@ class CollectionStructure(pg.CollectionStructureBase):
                     Literal(retagger_name),
                     Literal(create_index),
                     Literal(n_blocks),
-                    Literal([]),
-                )
-                )
+                    SQL("'{}'::int[]"),
+                ))
             except Exception:
-                self.collection.storage.conn.rollback()
+                storage.conn.rollback()
                 raise
             finally:
-                if self.collection.storage.conn.status == STATUS_BEGIN:
-                    # no exception, transaction in progress
-                    self.collection.storage.conn.commit()
+                if storage.conn.status == STATUS_BEGIN:
                     logger.debug(c.query.decode())
+                    if not omit_commit: # commit can be omitted to avoid releasing a lock
+                        # no exception, transaction in progress
+                        storage.conn.commit()
 
     def update_retagging(self, layer_name: str, retagger_name: str, completed_block: int, omit_commit: bool=False, omit_rollback: bool=False):
-        self.collection.storage.raise_if_view_based('update retagging')
+        storage = self.collection.storage
+        storage.raise_if_view_based('update retagging')
         retag_structure = self.load_retagging_structure(omit_commit=omit_commit, omit_rollback=omit_rollback)
         if layer_name not in retag_structure.keys():
-            raise pg.PgCollectionException(f"The layer {layer.name!r} is not being retagged. Cannot updated the structure.")
+            raise pg.PgCollectionException(f"The layer {layer_name!r} is not being retagged. Cannot update the structure.")
         layer_retag_structure = retag_structure[layer_name]
         struct_retagger = layer_retag_structure['retagger']
         if struct_retagger != retagger_name:
             # Sanity check: is the retagger name correct
             raise pg.PgCollectionException(f"The layer {layer.name!r} is not being retagged by {retagger_name!r}, but by {struct_retagger!r}.")
-        n_blocks = int(layer_retag_structure['n_blocks'])
-        if not int(completed_block) < n_blocks:
+        n_blocks = layer_retag_structure['n_blocks']
+        if n_blocks is not None and not int(completed_block) < int(n_blocks):
             raise ValueError(f'(!) Invalid value completed_block={completed_block}. completed_block must be smaller than n_blocks={n_blocks}.')
-        completed_blocks = list(layer_retag_structure['completed_blocks'])
+        completed_blocks = list(layer_retag_structure['completed_blocks'] or [])
         if int(completed_block) in completed_blocks:
             # Sanity check: hasn't the block already been marked as completed?
-            retagged_struct_table = pg.retagged_structure_table_name(self.collection.storage, self.collection.name)
+            retagged_struct_table = pg.retagged_structure_table_name(self.collection.name)
             raise ValueError(f'(!) Block {completed_block} is already marked as completed in {retagged_struct_table!r}. '+\
                              f' Completed blocks: {completed_blocks!r}. ')
-        # Update completed_blocks in the table: mark the given block as completed
+        # Update completed_blocks in the table: mark the given block as completed.
+        # Note: the update is made with a single atomic statement, so that parallel 
+        # workers updating the same row at the same time cannot overwrite each other's 
+        # updates. 
         completed_blocks.append( completed_block )
-        with self.collection.storage.conn.cursor() as c:
+        with storage.conn.cursor() as c:
             try:
-                c.execute(SQL("UPDATE {} SET completed_blocks = {} WHERE layer_name = {}").format(
-                    pg.retagged_structure_table_name(self.collection.storage, self.collection.name), 
-                    Literal(completed_blocks), 
-                    Literal(layer_name) 
+                c.execute(SQL("UPDATE {table} SET completed_blocks = array_append(COALESCE(completed_blocks, '{{}}'::int[]), {block}) "
+                              "WHERE layer_name = {layer} AND NOT ({block} = ANY(COALESCE(completed_blocks, '{{}}'::int[]))) "
+                              "RETURNING n_blocks, completed_blocks").format(
+                    table=pg.retagged_structure_table_identifier(storage, self.collection.name), 
+                    block=Literal(int(completed_block)), 
+                    layer=Literal(layer_name) 
                 ))
+                result = c.fetchone()
+                if result is None:
+                    # Block was marked as completed by someone else in the meanwhile
+                    # ( normally, this shouldn't happen )
+                    raise ValueError(f'(!) Block {completed_block} has already been marked as completed. ')
             except Exception:
-                self.collection.storage.conn.rollback()
+                storage.conn.rollback()
                 raise
             finally:
-                if self.collection.storage.conn.status == STATUS_BEGIN:
-                    # no exception, transaction in progress
-                    self.collection.storage.conn.commit()
+                if storage.conn.status == STATUS_BEGIN:
                     logger.debug(c.query.decode())
+                    if not omit_commit:
+                        # no exception, transaction in progress
+                        storage.conn.commit()
+        return result[0], list(result[1])
 
     def load_retagging_structure(self, update_structure:bool =False, omit_commit: bool=False, omit_rollback: bool=False):
         if not self.collection.exists(omit_commit=omit_commit, omit_rollback=omit_rollback):
             return None
         structure = {}
-        if not pg.retagged_structure_table_exists(self.collection.storage, self.collection.name):
+        storage = self.collection.storage
+        if not pg.retagged_structure_table_exists(storage, self.collection.name, 
+                                                  omit_commit=omit_commit, omit_rollback=omit_rollback):
             # There are no layers currently being retagged
             return structure
-        with self.collection.storage.conn.cursor() as c:
+        with storage.conn.cursor() as c:
             c.execute(SQL("SELECT layer_name, attributes, span_names, ambiguous, sparse, parent, enveloping, meta, layer_type, serialisation_module, "
                           "layer_template, retagger, create_index, n_blocks, completed_blocks FROM {};").
-                      format(pg.retagged_structure_table_name(self.collection.storage, self.collection.name)))
+                      format(pg.retagged_structure_table_identifier(storage, self.collection.name)))
 
             for row in c.fetchall():
                 structure[row[0]] = {'attributes': tuple(row[1]),
@@ -329,7 +350,7 @@ class CollectionStructure(pg.CollectionStructureBase):
                                      'retagger': row[11], 
                                      'create_index': row[12],
                                      'n_blocks': row[13],
-                                     'completed_blocks': row[17],
+                                     'completed_blocks': list(row[14]) if row[14] is not None else [],
                                      }
                 # Validate that 'layer_template_dict' was automatically converted to dict. 
                 # If it is still a string, something went wrong with the data conversion in 
@@ -339,7 +360,10 @@ class CollectionStructure(pg.CollectionStructureBase):
                     if not isinstance( layer_template_dict, dict ):
                         raise TypeError( ('(!) Failed loading layer {!r} retagged structure: layer_template_dict '+\
                                           'should be dict, not {}.').format( row[0], type(layer_template_dict) ) )
+        if not omit_commit:
+            # make a commit to avoid 'idle in transaction' status
+            storage.conn.commit()
         if update_structure:
-            self._structure = structure
-            self._modified = False
+            # Note: retagging structure is kept separately from the main structure
+            self._retagging_structure = structure
         return structure

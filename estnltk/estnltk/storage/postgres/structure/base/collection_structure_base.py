@@ -14,6 +14,7 @@ class CollectionStructureBase:
         self.collection = collection
 
         self._structure = None
+        self._retagging_structure = None
         self._modified  = True
         self._base_columns = ['id', 'data']
         self.load()
@@ -147,7 +148,7 @@ class CollectionStructureBase:
     #   Layer retagging (changing existing layers)     
     # =================================================
 
-    def create_retagged_layer_info_table(self):
+    def create_retagged_layer_info_table(self, omit_commit: bool=False):
         """Creates table containing information about layers currently being retagged. 
            The table is only created when layer retagging is initiated, and it can be 
            missing or empty if no layer is currently being retagged. 
@@ -165,21 +166,26 @@ class CollectionStructureBase:
         raise NotImplementedError
 
     def register_retagging(self, layer, layer_type: str, retagger_name: str, n_blocks: int=1, meta: dict = None, 
-                                 loader: str = None, is_sparse: bool = False, create_index: bool = False):
+                                 loader: str = None, is_sparse: bool = False, create_index: bool = False, 
+                                 omit_commit: bool=False):
         """Registers a retagging of an existing layer by inserting a new retagging job into the table. 
            If retagged_layer_info_table does not exist, then creates it beforehand. 
            Note: this method does not check that information inserted into the table is valid, the 
-           validation must be performed before the insertion.
+           validation must be performed before the insertion. 
+           Use omit_commit=True to avoid committing (e.g. in order to preserve a lock). 
            This method was added in estnltk v1.7.6, collection version 4.0.
         """
         raise NotImplementedError
 
-    def update_retagging(self, layer_name: str, retagger_name: str, completed_block: int):
+    def update_retagging(self, layer_name: str, retagger_name: str, completed_block: int, 
+                               omit_commit: bool=False, omit_rollback: bool=False):
         """Updates retagging status of an existing layer by marking a block as completed. 
            Provides minimal validation before the data insertion:
            a) checks that layer_name is currently being retagged by retagger_name;
-           b) checks that completed_block < n_blocks;
+           b) checks that completed_block < n_blocks (if n_blocks is not None);
            c) checks that completed_block is not in completed_blocks already;
+           The update is atomic, so parallel workers can safely call it at the same time. 
+           Returns tuple (n_blocks, completed_blocks) after the update.
            This method was added in estnltk v1.7.6, collection version 4.0.
         """
         raise NotImplementedError
