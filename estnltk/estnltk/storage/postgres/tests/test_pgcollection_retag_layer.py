@@ -408,8 +408,7 @@ class TestRetagLayer(unittest.TestCase):
         with self.assertRaises(ValueError):
             collection.retag_layer(UpperRetagger(), layer_template=Layer('tokens', attributes=('form',)))
         with self.assertRaises(ValueError):
-            collection.retag_layer(UpperRetagger(), layer_template=Layer('tokens', attributes=('form', 'upper'),
-                                                                         parent='something'))
+            collection.retag_layer(UpperRetagger(), layer_template=Layer('tokens', attributes=('form', 'upper', 'y')))
         # Retagger produces layers that do not match the given template
         with self.assertRaises(ValueError):
             collection.retag_layer(InconsistentRetagger(),

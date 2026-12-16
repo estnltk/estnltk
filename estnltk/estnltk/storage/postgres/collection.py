@@ -2229,7 +2229,10 @@ class PgCollection:
         return mock_text[retagger.output_layer]
 
     def _validate_retagged_layer_template(self, retagger, layer_template):
-        """Validates the template of the retagged layer against the retagger and the old structure."""
+        """Validates the template of the retagged layer against the retagger and the old structure.
+           Note: during the retagging, ambiguous, parent and enveloping attributes of the layer can 
+           be changed to different values than in the old structure. 
+        """
         layer_name = retagger.output_layer
         if not isinstance(layer_template, (Layer, RelationLayer)):
             raise TypeError('(!) layer_template must be an instance of Layer or RelationLayer, '+\
@@ -2246,12 +2249,6 @@ class PgCollection:
         is_relation_layer = isinstance(layer_template, RelationLayer)
         if is_relation_layer != old_struct.get('relation_layer', False):
             raise ValueError( "(!) Retagging cannot change the type of the layer {!r} (span layer vs relation layer).".format(layer_name) )
-        template_parent = layer_template.parent if isinstance(layer_template, Layer) else None
-        if template_parent != old_struct['parent'] or layer_template.enveloping != old_struct['enveloping']:
-            raise ValueError( ("(!) Retagging cannot change parent/enveloping of the layer {!r}: "+\
-                               "(parent={!r}, enveloping={!r}) in the template vs (parent={!r}, enveloping={!r}) "+\
-                               "in the collection.").format(layer_name, template_parent, layer_template.enveloping,
-                                                            old_struct['parent'], old_struct['enveloping']) )
         if is_relation_layer and tuple(layer_template.span_names) != tuple(old_struct['span_names']):
             raise ValueError( ("(!) Retagging cannot change span_names of the relation layer {!r}: "+\
                                "{!r} vs {!r}.").format(layer_name, tuple(layer_template.span_names),
