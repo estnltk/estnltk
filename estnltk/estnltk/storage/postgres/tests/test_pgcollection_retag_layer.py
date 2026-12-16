@@ -406,9 +406,15 @@ class TestRetagLayer(unittest.TestCase):
             collection.retag_layer(InconsistentRetagger())
         # Wrong layer template
         with self.assertRaises(ValueError):
+            # fails before starting retagging
             collection.retag_layer(UpperRetagger(), layer_template=Layer('tokens', attributes=('form',)))
         with self.assertRaises(ValueError):
-            collection.retag_layer(UpperRetagger(), layer_template=Layer('tokens', attributes=('form', 'upper', 'y')))
+            # fails after starting retagging: expected layer template in database does not match with the 
+            # output layer created by retagger
+            collection.retag_layer(UpperRetagger(), layer_template=Layer('tokens', attributes=('form', 'upper'),
+                                                                                   enveloping='something'))
+        # Clean-up retagging table before the new try
+        collection.abort_retagging('tokens')
         # Retagger produces layers that do not match the given template
         with self.assertRaises(ValueError):
             collection.retag_layer(InconsistentRetagger(),

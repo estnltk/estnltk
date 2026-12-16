@@ -2230,8 +2230,8 @@ class PgCollection:
 
     def _validate_retagged_layer_template(self, retagger, layer_template):
         """Validates the template of the retagged layer against the retagger and the old structure.
-           Note: during the retagging, ambiguous, parent and enveloping attributes of the layer can 
-           be changed to different values than in the old structure. 
+           Note: retagging can change ambiguous, parent and enveloping attributes of the layer to 
+           different values than in the old structure. 
         """
         layer_name = retagger.output_layer
         if not isinstance(layer_template, (Layer, RelationLayer)):
