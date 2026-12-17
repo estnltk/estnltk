@@ -891,7 +891,11 @@ class PgCollection:
         for i, t in self.select(layers=[layer], **kwargs):
             counter.update(t[layer].count_values(attr))
         return counter
-        
+
+    # =================================================
+    #   Layer tagging (creation of new layers)         
+    #   (incl building N-gram index for a layer)       
+    # =================================================
 
     def add_layer(self, layer_template: Union[Layer, RelationLayer],
                         layer_type: str = 'detached',
@@ -1160,6 +1164,11 @@ class PgCollection:
                 raise PgCollectionException(f"Cannot add ngram index: layer {layer_name!r} does not have "+\
                                             f"attribute {attr!r}. "+\
                                             f"Existing attributes: {layer_struct['attributes']!r}.")
+        retagging_structure = self._structure.load_retagging_structure()
+        if layer_name in retagging_structure:
+            raise PgCollectionException(f"Layer {layer_name!r} is currently being retagged, cannot "+\
+                                         "create ngram index. Finish or abort retagging first, then "+\
+                                         "create ngram index.")
         # Validate that the layer is empty
         if layer_type == 'fragmented':
             layer_table_name_str = fragment_table_name(self.name, layer_name)
@@ -1315,7 +1324,6 @@ class PgCollection:
             raise PgCollectionException("Creating relation layers is not supported in collection version {!r}.".format(self.version))
         if create_relation_layer and ngram_index:
             raise NotImplementedError("Creating relation layers with ngram_index not implemented.")
-        
         logger.info('collection: {!r}'.format(self.name))
         if self._is_empty:
             raise PgCollectionException("can't add fragmented layer {!r}, the collection is empty".format(layer_name))
@@ -1535,6 +1543,14 @@ class PgCollection:
         if self._is_empty:
             raise PgCollectionException("can't add detached layer {!r}, the collection is empty".format(layer_name))
         if self.has_layer(layer_name):
+            if mode in ['overwrite', 'append']:
+                # Check retagging status
+                retagging_structure = self._structure.load_retagging_structure()
+                affected_by_retagging = PgCollection._get_layers_affected_by_retagging(retagging_structure)
+                if layer_name in affected_by_retagging:
+                    status_msg = affected_by_retagging[layer_name]
+                    raise PgCollectionException(f"{status_msg.capitalize()}, "+\
+                                                f"cannot append or overwrite {layer_name!r}.")
             if mode == 'overwrite':
                 logger.info("overwriting output layer: {!r}".format(layer_name))
                 self.delete_layer(layer_name=layer_name, cascade=True)
@@ -1877,8 +1893,16 @@ class PgCollection:
         # Validate output layers according to the mode.
         # In case of overwrite mode, remove old layer tables
         deletable_layers = []
+        retagging_structure = self._structure.load_retagging_structure()
+        affected_by_retagging = PgCollection._get_layers_affected_by_retagging(retagging_structure)
         for layer_name in tagger.output_layers:
             if layer_name in existing_layers:
+                if mode in ['overwrite', 'append']:
+                    # Check retagging status
+                    if layer_name in affected_by_retagging:
+                        status_msg = affected_by_retagging[layer_name]
+                        raise PgCollectionException(f"{status_msg.capitalize()}, "+\
+                                                    f"cannot append or overwrite {layer_name!r}. ")
                 if mode == 'overwrite':
                     logger.info("overwriting output layer: {!r}".format(layer_name))
                     # Postpone layer deletion until all layers have been checked
@@ -2180,7 +2204,7 @@ class PgCollection:
             raise PgCollectionException( ("Layer {!r} is already being retagged. Use retag_layer_block(...) "+\
                                           "or retag_layer(..., mode='append') to continue the retagging, "+\
                                           "or abort_retagging(...) to discard it.").format(layer_name) )
-        if retagged_table_exists:  # TODO: call it explicitly ?!
+        if retagged_table_exists:
             raise PgCollectionException( ("Retagged layer table of {!r} already exists although the layer is not "+\
                                           "registered as being retagged. Use abort_retagging(...) to remove "+\
                                           "the table.").format(layer_name) )
@@ -2228,7 +2252,7 @@ class PgCollection:
                                                                                      retagger.__class__.__name__) ) from template_error
         return mock_text[retagger.output_layer]
 
-    def _validate_retagged_layer_template(self, retagger, layer_template):
+    def _validate_retagged_layer_template(self, retagger, layer_template, retagging_structure):
         """Validates the template of the retagged layer against the retagger and the old structure.
            Note: retagging can change ambiguous, parent and enveloping attributes of the layer to 
            different values than in the old structure. 
@@ -2253,6 +2277,12 @@ class PgCollection:
             raise ValueError( ("(!) Retagging cannot change span_names of the relation layer {!r}: "+\
                                "{!r} vs {!r}.").format(layer_name, tuple(layer_template.span_names),
                                                        tuple(old_struct['span_names'])) )
+        affected_by_retagging = PgCollection._get_layers_affected_by_retagging(retagging_structure)
+        if layer_name in affected_by_retagging:
+            # We cannot retag a layer that is already being retagged or is parent or enveloped layer 
+            # of a retagged layer
+            status_msg = affected_by_retagging[layer_name]
+            raise PgCollectionException(f"{status_msg.capitalize()}, it cannot be retagged.")
 
     @staticmethod
     def _retagged_structure_tuple(layer_name: str, struct: dict):
@@ -2267,6 +2297,30 @@ class PgCollection:
                 layer.parent if isinstance(layer, Layer) else None,
                 layer.enveloping,
                 tuple(layer.span_names) if isinstance(layer, RelationLayer) else None)
+
+    @staticmethod
+    def _get_layers_affected_by_retagging(retagging_structure):
+        """Takes out all layers that are affected by retagging (retagged layers, 
+           and their parent and enveloping layers) from the retagging_structure. 
+           Returns a dict mapping from affected layer name to the status message 
+           explaining layer's role in the current retagging structure, e.g. 
+           f'layer {a!r} is currently being retagged' or 
+           f'layer {a!r} is a parent of layer {b!r} currently being retagged'."""
+        affected_layers = {}
+        for retagged_layer in retagging_structure.keys():
+            affected_layers[retagged_layer] = \
+                f'layer {retagged_layer!r} is currently being retagged'
+            retagged_parent = retagging_structure[retagged_layer]['parent']
+            if isinstance(retagged_parent, str):
+                affected_layers[retagged_parent] = \
+                    f'layer {retagged_parent!r} is a parent of '+\
+                    f'layer {retagged_layer!r} currently being retagged'
+            retagged_enveloping = retagging_structure[retagged_layer]['enveloping']
+            if isinstance(retagged_enveloping, str):
+                affected_layers[retagged_enveloping] = \
+                    f'layer {retagged_enveloping!r} is enveloped by '+\
+                    f'layer {retagged_layer!r} currently being retagged'
+        return affected_layers
 
     def _validate_retagger_against_retagging(self, retagger, retagging_struct: dict):
         """Validates that the retagger is consistent with a registered retagging job."""
@@ -2383,7 +2437,7 @@ class PgCollection:
         # Create / validate the template
         if layer_template is None:
             layer_template = self._make_retagged_layer_template(retagger)
-        self._validate_retagged_layer_template(retagger, layer_template)
+        self._validate_retagged_layer_template(retagger, layer_template, retagging_structure)
         layer_table = layer_table_name(self.name, layer_name)
         retagged_table = retagged_layer_table_name(self.name, layer_name)
         if create_index is None:
@@ -2873,6 +2927,19 @@ class PgCollection:
                                          "the following dependent layers also have ngram tables: {!r}; "+ \
                                          'set cascade=True to remove layer '+ \
                                          'along with its dependents, including ngram tables.').format(layer_name, dependent_layers_with_ngrams))
+        # Check whether deletable layers are affected by retagging
+        retagging_structure = self._structure.load_retagging_structure()
+        affected_by_retagging = \
+            PgCollection._get_layers_affected_by_retagging(retagging_structure)
+        if layer_name in affected_by_retagging:
+            status_msg = affected_by_retagging[layer_name]
+            raise PgCollectionException(f"can't delete layer {layer_name!r}, {status_msg}. "+ \
+                                         "abort retagging first, then delete the layer.")
+        for layer in deletable_layers:
+            if layer in affected_by_retagging:
+                status_msg = affected_by_retagging[layer]
+                raise PgCollectionException(f"can't delete layer {layer!r}, {status_msg}. "+ \
+                                             "abort retagging first, then delete the layer.")
         # Delete layers from structure table
         # a) get layer types
         deletable_layer_types = {}

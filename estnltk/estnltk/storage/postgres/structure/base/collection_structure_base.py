@@ -218,6 +218,8 @@ class CollectionStructureBase:
         """Loads information about layers currently being retagged from the retagged_layer_info_table. 
            If retagged_layer_info_table does not exist or there are no layers currently being retagged, 
            then returns an empty dict. 
+           Note: for backwards compatibility, the default implementation of this method always returns 
+           an empty dict. 
            This method was added in estnltk v1.7.6, collection version 4.0.
         """
-        raise NotImplementedError
+        return {}
