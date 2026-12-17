@@ -896,6 +896,27 @@ class PgCollection:
     #   Layer tagging (creation of new layers)         
     #   (incl building N-gram index for a layer)       
     # =================================================
+    #
+    #  Tagging workflow for detached layers:
+    #   1) add_layer(...) registers the tagging of a layer in the 
+    #      structure table ({collection}__structure), and creates 
+    #      an empty layer table ({collection}__{layer}__{layer_type});
+    #   2) create_layer_block(...) (one or more parallel workers) applies the
+    #      tagger for creating layers and writes results into the layer table. 
+    #      Every processed Text gets a row in the layer table (except for 
+    #      sparse layers, where empty layers are excluded from the table);
+    #   3) create_layers_block(...) (one or more parallel workers) applies a 
+    #      multi-layer tagger for creating layers and writing simultaneously 
+    #      into multiple layer tables. 
+    #  create_layer(...) performs single layer tagging using a single worker. 
+    #  create_layers(...) performs multi-layer tagging using a single worker. 
+    #
+    #  Tagging workflow for fragmented layers:
+    #  create_fragmented_layer(...) performs a fragmented layer tagging using 
+    #      a single worker. While detached layer tables store at maximum one 
+    #      layer per processed Text, fragmented layer tables can store multiple 
+    #      layer instances per processed Text. 
+    #
 
     def add_layer(self, layer_template: Union[Layer, RelationLayer],
                         layer_type: str = 'detached',
@@ -2300,10 +2321,11 @@ class PgCollection:
 
     @staticmethod
     def _get_layers_affected_by_retagging(retagging_structure):
-        """Takes out all layers that are affected by retagging (retagged layers, 
-           and their parent and enveloping layers) from the retagging_structure. 
-           Returns a dict mapping from affected layer name to the status message 
-           explaining layer's role in the current retagging structure, e.g. 
+        """Takes out all layers that are affected by retagging or that are affecting 
+           retagging indirectly (retagged layers and their parent and enveloping 
+           layers) from the retagging_structure. 
+           Returns a dict mapping from affected/affecting layer name to the status 
+           message explaining layer's role in the current retagging structure, e.g. 
            f'layer {a!r} is currently being retagged' or 
            f'layer {a!r} is a parent of layer {b!r} currently being retagged'."""
         affected_layers = {}
