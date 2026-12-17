@@ -441,5 +441,44 @@ class TestRetagLayer(unittest.TestCase):
         self._assert_no_retagging_leftovers(collection, layer='chunks')
         self.assertEqual(collection.structure['chunks']['enveloping'], 'tokens')
 
+    @staticmethod
+    def _count_word_annotations(layer):
+        return [(span.text, len(span.annotations)) for span in layer]
+
+    def test_retagging_vabamorf_morph_analysis(self):
+        # Test that retagging works with Vabamorf's tooling and pipeline
+        from estnltk.taggers import VabamorfAnalyzer
+        from estnltk.taggers import VabamorfDisambiguator
+        from estnltk.taggers import PostMorphAnalysisTagger
+        from estnltk.taggers import MorphAnalysisReorderer
+        collection = self.storage.add_collection(get_random_collection_name())
+        vm_analyzer      = VabamorfAnalyzer()
+        vm_post_analyzer = PostMorphAnalysisTagger()
+        vm_disambiguator = VabamorfDisambiguator()
+        vm_reorderer     = MorphAnalysisReorderer()
+        # Create collection with morphologically ambiguous words
+        with collection.insert() as collection_insert:
+            for t in ['Lae äpp kohe alla!', 'Naeris sädeles vees ja mees puhus mulle.']:
+                collection_insert( Text(t).tag_layer( vm_analyzer.input_layers ) )
+        collection.create_layer( tagger=vm_analyzer )
+        morph_layers = list((self._get_layers(collection, layer=vm_analyzer.output_layer)).values())
+        # Check count of ambiguous words before disambiguation
+        self.assertListEqual( TestRetagLayer._count_word_annotations(morph_layers[0]), 
+                              [('Lae', 7), ('äpp', 1), ('kohe', 2), ('alla', 2), ('!', 1)] )
+        self.assertListEqual( TestRetagLayer._count_word_annotations(morph_layers[1]), 
+                              [('Naeris', 7), ('sädeles', 1), ('vees', 1), ('ja', 1), ('mees', 2), 
+                               ('puhus', 2), ('mulle', 3), ('.', 1)] )
+        collection.retag_layer( vm_post_analyzer )
+        collection.retag_layer( vm_disambiguator )
+        collection.retag_layer( vm_reorderer )
+        # Check count of ambiguous words after disambiguation
+        morph_layers = list((self._get_layers(collection, layer=vm_disambiguator.output_layer)).values())
+        self.assertListEqual( TestRetagLayer._count_word_annotations(morph_layers[0]), 
+                              [('Lae', 2), ('äpp', 1), ('kohe', 1), ('alla', 1), ('!', 1)] )
+        self.assertListEqual( TestRetagLayer._count_word_annotations(morph_layers[1]), 
+                              [('Naeris', 1), ('sädeles', 1), ('vees', 1), ('ja', 1), ('mees', 1), 
+                               ('puhus', 1), ('mulle', 1), ('.', 1)] )
+
+
 if __name__ == '__main__':
     unittest.main()

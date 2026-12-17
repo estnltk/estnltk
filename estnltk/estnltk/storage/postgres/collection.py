@@ -2532,7 +2532,7 @@ class PgCollection:
                 if conn.status == STATUS_BEGIN:
                     # no exception, transaction in progress
                     conn.commit()
-        logger.info('retagging of layer {!r} started'.format(layer_name))
+        logger.info(f'retagging of layer {layer_name!r} started (retagger: {retagger.__class__.__name__})')
 
     def retag_layer_block(self, retagger, block, mode=None, query_length_limit=5000000, auto_finish=True):
         """Retags a block of the layer.
