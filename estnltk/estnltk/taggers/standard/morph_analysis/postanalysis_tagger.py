@@ -37,7 +37,7 @@ class PostMorphAnalysisTagger(Retagger):
     """Applies post-corrections to ambiguous morphological analysis 
        layer before the disambiguation process.
        This tagger should be applied before VabamorfDisambiguator."""
-    output_attributes = ESTNLTK_MORPH_ATTRIBUTES + (IGNORE_ATTR, )
+    output_attributes = (NORMALIZED_TEXT,) + ESTNLTK_MORPH_ATTRIBUTES + (IGNORE_ATTR, )
     conf_param = ['ignore_emoticons', 'ignore_xml_tags', 'ignore_hashtags',
                   'fix_names_with_initials',
                   'fix_emoticons', 'fix_www_addresses', 'fix_email_addresses',
@@ -625,6 +625,7 @@ class PostMorphAnalysisTagger(Retagger):
                     _create_empty_morph_record(word=word, layer_attributes = current_attributes)
                 # Add ignore attribute
                 empty_morph_record[IGNORE_ATTR] = False
+                empty_morph_record[NORMALIZED_TEXT] = word.text
                 # Carry over extra attributes
                 if extra_attributes and len(morph_spans[morph_span_id].annotations) > 0:
                     # Assume that extra attributes are same for each annotation (of the word):
@@ -727,6 +728,7 @@ class PostMorphAnalysisTagger(Retagger):
                         root, root_tokens, lemma = \
                             _postprocess_root( ordinal_number_str_final, analysis['partofspeech'] )
                         a = dict()
+                        a[NORMALIZED_TEXT] = token_str
                         a['root'] = root
                         a['lemma'] = lemma
                         a['root_tokens'] = root_tokens
@@ -735,6 +737,7 @@ class PostMorphAnalysisTagger(Retagger):
                         root, root_tokens, lemma = \
                             _postprocess_root( number_str_final, analysis['partofspeech'] )
                         a = dict()
+                        a[NORMALIZED_TEXT] = token_str
                         a['root'] = root
                         a['lemma'] = lemma
                         a['root_tokens'] = root_tokens
