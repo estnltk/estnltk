@@ -1122,14 +1122,15 @@ class PgCollection:
 
     def add_layer_ngram_index(self, layer_name: str, ngram_index: Dict[str, int], overwrite: bool=False) -> None:
         """
-        Adds layer ngram index to detached or fragmented layer of this collection. 
+        Adds layer ngram index to an empty detached or fragmented layer of this collection. 
         Use this method to create an empty layer ngram index table that will be filled in 
         with data later. 
         
         Important: normally, this method will be called inside collection.add_layer(...) 
         upon creating a new layer table, and you do not need to call it by yourself. 
         If you call it after you've already added some data to the layer, it will raise 
-        an exception. 
+        an exception. If you want to add ngram index to a layer that already contains 
+        data, use the method collection.create_layer_ngram_index(...) instead. 
 
         Args:
             layer_name: str
@@ -1148,9 +1149,150 @@ class PgCollection:
                 layer, then an exception will be raised.
                 Default: False.
         """
+        layer_type = self._validate_layer_ngram_index_args(layer_name, ngram_index, 'add_layer_ngram_index')
+        # Validate that the layer is empty
+        if layer_type == 'fragmented':
+            layer_table_name_str = fragment_table_name(self.name, layer_name)
+        else:
+            layer_table_name_str = layer_table_name(self.name, layer_name)
+        layer_table_identifier_str = pg.table_identifier(self.storage, layer_table_name_str)
+        if not is_empty(self.storage, table_identifier=layer_table_identifier_str):
+            raise PgCollectionException(f"Cannot add ngram index: layer {layer_name!r} is not empty. "+\
+                                         "Use collection.create_layer_ngram_index(...) for adding "+\
+                                         "ngram index to a layer that contains data.")
+        # Finally, check for existence of the ngram index table
+        self._handle_existing_layer_ngram_index(layer_name, overwrite)
+        self._create_layer_ngram_index_table(layer_name, ngram_index, layer_type)
+        logger.info('{!r} ngram index table created.'.format(layer_name))
+
+
+    def create_layer_ngram_index(self, layer_name: str, ngram_index: Dict[str, int], overwrite: bool=False, 
+                                       create_ngram_index: bool=False, progressbar: str=None, 
+                                       query_length_limit: int=5000000) -> None:
+        """
+        Creates layer ngram index for an existing detached or fragmented layer of this 
+        collection, and fills the index with ngram fingerprints of the layer's data. 
+        
+        Use this method to add ngram index to a layer that already contains data, e.g. 
+        after the layer has been retagged (retagging deletes the old ngram index), or 
+        after the layer has been created block-wise via collection.create_layer_block(...). 
+        
+        Ngram fingerprints are created in the same way as in collection.create_layer(...) 
+        and collection.create_fragmented_layer(...): 
+        * for a detached layer, there will be one row per each Text object of the 
+          collection (sparse layers also get rows for Text objects with empty layers); 
+        * for a fragmented layer, there will be one row per each fragment of the layer; 
+        
+        Note: you should not add new data to the layer while the ngram index is being 
+        created, as the new data may not get indexed. If the creation of the index fails, 
+        the partially filled ngram index table is removed. 
+        
+        Args:
+            layer_name: str
+                A name of detached or fragmented layer for which ngram index is created. 
+                The layer must exist in the collection. 
+            ngram_index: Dict[str, int]
+                Specifies layer's attributes for which to create ngram index, along with 
+                the maximum lengths of the corresponding ngrams. 
+                For instance, {'attr_a': 2} creates unigrams and bigrams index column for 
+                'attr_a', and {'attr_b': 3} creates unigrams, bigrams and trigrams index 
+                column for 'attr_b'. 
+            overwrite: bool
+                Whether an existing layer ngram index table will be deleted before creating 
+                a new table. If not set and there is an existing layer ngram index for this 
+                layer, then an exception will be raised.
+                Default: False.
+            create_ngram_index: bool
+                Whether to create an array (gin) index over the ngram index columns after 
+                the ngram index table has been filled. 
+                Default: False.
+            progressbar: str
+                if 'notebook', display progressbar as a jupyter notebook widget
+                if 'unicode', use unicode (smooth blocks) to fill the progressbar
+                if 'ascii', use ASCII characters (1-9 #) to fill the progressbar
+                else disable progressbar (default). 
+                Note: only used with detached layers. 
+            query_length_limit: int
+                soft approximate query length limit in unicode characters, can be exceeded 
+                by the length of last buffer insert
+        """
+        layer_type = self._validate_layer_ngram_index_args(layer_name, ngram_index, 'create_layer_ngram_index')
+        self._handle_existing_layer_ngram_index(layer_name, overwrite)
+        self._create_layer_ngram_index_table(layer_name, ngram_index, layer_type)
+        ngram_index_keys = tuple(ngram_index.keys())
+        ngram_table_id = layer_ngrams_table_identifier(self.storage, self.name, layer_name)
+        conn = self.storage.conn
+        conn.commit()
+        conn.autocommit = False
+        text_id = None
+        rows_count = 0
+        try:
+            if layer_type == 'detached':
+                # Iterate over Text objects with the layer (in the same way as in create_layer). 
+                # Note: for a sparse layer, Text objects without layer rows are also yielded 
+                # (with empty layers), and they will get rows with empty ngram fingerprints.
+                ngram_columns = ('id', 'text_id') + ngram_index_keys
+                data_iterator = self.select(layers=[layer_name], progressbar=progressbar)
+                with BufferedTableInsert(conn, ngram_table_id, columns=ngram_columns, 
+                                         query_length_limit=query_length_limit) as ngram_inserter:
+                    for text_id, text in data_iterator:
+                        layer = text[layer_name]
+                        ngram_values = [text_id, text_id]
+                        ngram_values.extend([create_ngram_fingerprint_index(layer=layer,
+                                                                            attribute=attr,
+                                                                            n=ngram_index[attr])
+                                                               for attr in ngram_index_keys])
+                        ngram_inserter.insert( ngram_values )
+                        rows_count += 1
+            else:
+                # Iterate over fragments (in the same way as fragments are loaded in 
+                # PgSubCollectionFragments): fragment layers are created without Text objects
+                ngram_columns = ('id', 'parent_id', 'text_id') + ngram_index_keys
+                fragment_table_id = layer_table_identifier(self.storage, self.name, layer_name, 
+                                                           layer_type='fragmented')
+                with conn.cursor('create_ngram_index_read', withhold=True) as read_cursor:
+                    read_cursor.itersize = 1000
+                    read_cursor.execute(SQL('SELECT id, parent_id, text_id, data FROM {} ORDER BY id').format(
+                                        fragment_table_id))
+                    with BufferedTableInsert(conn, ngram_table_id, columns=ngram_columns, 
+                                             query_length_limit=query_length_limit) as ngram_inserter:
+                        for fragment_id, parent_id, text_id, fragment_dict in read_cursor:
+                            layer = dict_to_layer(fragment_dict)
+                            ngram_values = [fragment_id, parent_id, text_id]
+                            ngram_values.extend([create_ngram_fingerprint_index(layer=layer,
+                                                                                attribute=attr,
+                                                                                n=ngram_index[attr])
+                                                                   for attr in ngram_index_keys])
+                            ngram_inserter.insert( ngram_values )
+                            rows_count += 1
+        except Exception as ngram_index_error:
+            if text_id is not None:
+                ngram_index_error_msg = ('Creating ngram index failed at document with id {} '+\
+                                         'due to an error: {}.').format(text_id, ngram_index_error)
+            else:
+                ngram_index_error_msg = ('Creating ngram index failed due to an error: {}.'+\
+                                         '').format(ngram_index_error)
+            logger.error(ngram_index_error_msg)
+            conn.rollback()
+            # Remove the partially filled ngram index table
+            drop_layer_ngrams_table(self.storage, self.name, layer_name)
+            raise
+        finally:
+            if conn.status == STATUS_BEGIN:
+                # no exception, transaction in progress
+                conn.commit()
+        logger.info('{!r} ngram index table created and filled with {} rows.'.format(layer_name, rows_count))
+        # create ngram array index
+        if create_ngram_index:
+            self.create_layer_index(layer_name, index_type='ngram_index', ngram_index=ngram_index)
+
+    def _validate_layer_ngram_index_args(self, layer_name: str, ngram_index: Dict[str, int], method_name: str) -> str:
+        """Validates arguments and conditions for adding / creating layer ngram index. 
+           Returns type of the layer ('detached' or 'fragmented').
+        """
         if not self.exists():
             raise PgCollectionException('collection {!r} does not exist'.format(self.name))
-        self.storage.raise_if_view_based('add_layer_ngram_index')
+        self.storage.raise_if_view_based(method_name)
         if layer_name is None:
             raise ValueError("(!) layer_name must be specified.")
         if ngram_index is None:
@@ -1190,15 +1332,10 @@ class PgCollection:
             raise PgCollectionException(f"Layer {layer_name!r} is currently being retagged, cannot "+\
                                          "create ngram index. Finish or abort retagging first, then "+\
                                          "create ngram index.")
-        # Validate that the layer is empty
-        if layer_type == 'fragmented':
-            layer_table_name_str = fragment_table_name(self.name, layer_name)
-        else:
-            layer_table_name_str = layer_table_name(self.name, layer_name)
-        layer_table_identifier_str = pg.table_identifier(self.storage, layer_table_name_str)
-        if not is_empty(self.storage, table_identifier=layer_table_identifier_str):
-            raise PgCollectionException(f"Cannot add ngram index: layer {layer_name!r} is not empty. ")
-        # Finally, check for existence of the ngram index table
+        return layer_type
+
+    def _handle_existing_layer_ngram_index(self, layer_name: str, overwrite: bool) -> None:
+        """Raises an exception if layer already has ngram index, or deletes the index if overwrite is set."""
         if self.has_ngram_index(layer_name):
             if not overwrite:
                 raise PgCollectionException(f"Layer {layer_name!r} already has layer ngram index. " +\
@@ -1207,6 +1344,9 @@ class PgCollection:
             else:
                 drop_layer_ngrams_table(self.storage, self.name, layer_name)
                 logger.info('overwrite mode: deleted existing layer ngrams table.')
+
+    def _create_layer_ngram_index_table(self, layer_name: str, ngram_index: Dict[str, int], layer_type: str) -> None:
+        """Creates an empty layer ngram index table (along with text_id index)."""
         conn = self.storage.conn
         conn.commit()
         conn.autocommit = False
@@ -1253,7 +1393,6 @@ class PgCollection:
                 if conn.status == STATUS_BEGIN:
                     # no exception, transaction in progress
                     conn.commit()
-        logger.info('{!r} ngram index table created.'.format(layer_name))
 
 
     def create_fragmented_layer(self, tagger=None, fragmenter:callable=None, layer_template:Layer=None, \
@@ -1413,7 +1552,7 @@ class PgCollection:
                                     ngram_values = [fragment_id, parent_layer_id, text_id]
                                     ngram_values.extend([create_ngram_fingerprint_index(layer, attr, n)
                                                                          for attr, n in ngram_index.items()])
-                                    ngram_index_buffered_inserter.insert( values )
+                                    ngram_index_buffered_inserter.insert( ngram_values )
                                 fragment_id += 1
                         else:
                             for record in row_mapper(row):
@@ -1430,7 +1569,7 @@ class PgCollection:
                                     ngram_values = [fragment_id, parent_layer_id, text_id]
                                     ngram_values.extend([create_ngram_fingerprint_index(layer, attr, n)
                                                                for attr, n in ngram_index.items()])
-                                    ngram_index_buffered_inserter.insert( values )
+                                    ngram_index_buffered_inserter.insert( ngram_values )
                                 fragment_id += 1
             except Exception as layer_creation_error:
                 no_errors = False
@@ -2417,7 +2556,7 @@ class PgCollection:
 
         Note: if the layer has an ngram index, the index will be deleted once the
         retagging is finished. An ngram index for the retagged layer must be added
-        after the retagging has been completed.
+        after the retagging has been completed, e.g. via create_layer_ngram_index(...).
 
         :param retagger: Retagger
             Retagger which changes the layer retagger.output_layer.
@@ -2468,7 +2607,7 @@ class PgCollection:
         if self.has_ngram_index(layer_name):
             logger.warning( ('Layer {!r} has an ngram index which will be deleted after the retagging '+\
                              'has been finished. If needed, add the ngram index after the retagging '+\
-                             'has been completed.').format(layer_name) )
+                             'has been completed via create_layer_ngram_index(...).').format(layer_name) )
         conn = self.storage.conn
         conn.commit()
         conn.autocommit = False
@@ -2867,7 +3006,7 @@ class PgCollection:
         self.refresh()
         if ngram_index_deleted:
             logger.warning( ('ngram index of the layer {!r} was deleted. If needed, add the ngram index '+\
-                             'to the retagged layer.').format(layer_name) )
+                             'to the retagged layer via create_layer_ngram_index(...).').format(layer_name) )
         if create_index:
             self.create_layer_index(layer_name, index_type='data')
         logger.info('retagging of layer {!r} finished'.format(layer_name))

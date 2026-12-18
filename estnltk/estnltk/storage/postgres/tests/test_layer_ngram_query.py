@@ -147,8 +147,10 @@ class TestLayerNgramIndexTable(unittest.TestCase):
         # Sanity check : the table does not exist yet
         self.assertFalse( layer_ngrams_table_exists(self.storage, collection_name, tagger.output_layer) )
         
-        # Create layer table with a separate n-gram index table
-        collection.create_layer( tagger=tagger, ngram_index={"lemma": 2, "partofspeech": 3} )
+        # Create layer table 
+        collection.create_layer( tagger=tagger )
+        # Create corresponding layer n-gram index, in a separate table 
+        collection.create_layer_ngram_index( tagger.output_layer, ngram_index={"lemma": 2, "partofspeech": 3} )
 
         # Sanity check : the table has been created
         self.assertTrue( layer_ngrams_table_exists(self.storage, collection_name, tagger.output_layer) )
