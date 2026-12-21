@@ -9,7 +9,6 @@ import random
 import re
 import unittest
 
-import pytest
 from psycopg2.sql import SQL
 
 from estnltk_core import Layer
@@ -392,9 +391,10 @@ class TestLayerNgramQuery(unittest.TestCase):
         
         self.storage.delete_collection(collection.name)
 
-    def test_layer_ngram_index_creation_before_layer_creation(self):
-        # Test that collection.add_layer() can be used to create layer ngram index 
-        # before creating layer with collection.create_layer()
+    def test_layer_creation_with_layer_ngram_index_creation(self):
+        # Test that collection.create_layer() can be used to create both 
+        # layer and layer ngram index. However, the layer will be created 
+        # first and only afterwards the layer ngram index will be added
         from estnltk.taggers import VabamorfTagger
         collection_name = get_random_collection_name()
         collection = self.storage.add_collection(collection_name)
@@ -407,12 +407,21 @@ class TestLayerNgramQuery(unittest.TestCase):
             collection_insert(text2, key=2)
 
         tagger = VabamorfTagger(disambiguate=False, output_layer='morph_analysis')
-        # Create layer table and ngram index
-        collection.add_layer(tagger.get_layer_template(), 
-                             ngram_index={"lemma": 2}, 
-                             create_ngram_index=True)
-        # Fill layer table with data
+        # Create layer table
+        with self.assertWarnsRegex(UserWarning, \
+                  r'\(!\) Creating layer ngram index tables via add_layer\(\.\.\.\) method is deprecated' ):
+            # add_layer gives warning because adding ngram_index has no effect
+            collection.add_layer(tagger.get_layer_template(), 
+                                 ngram_index={"lemma": 2}, 
+                                 create_ngram_index=True)
+        # Sanity check : the ngram index is still missing
+        self.assertFalse( collection.has_ngram_index(tagger.output_layer) )
+        
+        # Fill layer table with data (and add layer ngram index)
         collection.create_layer(tagger=tagger, ngram_index={"lemma": 2}, mode='append')
+        
+        # Sanity check : the ngram index has been created
+        self.assertTrue( collection.has_ngram_index(tagger.output_layer) )
         
         # Test queries
         # Q1 : lemma=("keelitama", "kalor")
@@ -426,9 +435,9 @@ class TestLayerNgramQuery(unittest.TestCase):
         self.assertEqual(len(res), 1)
         self.assertEqual(res[0][0], 1)
 
-    @pytest.mark.filterwarnings("ignore:Metadata items were lost during the sparse insertion")
     def test_layer_ngram_query_on_sparse_layer(self):
         # Test that LayerNgramQuery successfully works with sparse layers
+        import warnings
         collection_name = get_random_collection_name()
         collection = self.storage.add_collection(collection_name)
         # Assert structure version 3.0+ (required for sparse layers)
@@ -450,8 +459,11 @@ class TestLayerNgramQuery(unittest.TestCase):
                                                           force_str_values=True)
 
         # Create layers
-        collection.create_layer( tagger=even_number_tagger, sparse=True )
-        collection.create_layer( tagger=sixth_number_tagger, sparse=True )
+        with warnings.catch_warnings():
+            # Ignore warnings about lost metadata items
+            warnings.filterwarnings("ignore", message='Metadata items were lost during the sparse insertion')
+            collection.create_layer( tagger=even_number_tagger, sparse=True )
+            collection.create_layer( tagger=sixth_number_tagger, sparse=True )
 
         # Create corresponding layer n-gram indexes
         collection.create_layer_ngram_index( even_number_tagger.output_layer, ngram_index={'normalized': 2} )
