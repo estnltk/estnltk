@@ -94,6 +94,10 @@ class TestLayerNgramIndexTable(unittest.TestCase):
         # Sanity check : the ngram index table should now exist
         self.assertTrue( collection.has_ngram_index(tagger.output_layer) )
         
+        # Validate that ngram_index in database matches the input ngram_index
+        db_layer_ngram_index = collection.get_layer_ngram_index_dict(tagger.output_layer)
+        self.assertEqual(db_layer_ngram_index, {"lemma": 2, "partofspeech": 3})
+        
         # Validate that ngram index cannot be added twice (if overwrite=False)
         with self.assertRaises( PgCollectionException ):
             collection.create_layer_ngram_index( tagger.output_layer, \
@@ -116,7 +120,11 @@ class TestLayerNgramIndexTable(unittest.TestCase):
 
         # Sanity check : the ngram index should now exist
         self.assertTrue( collection.has_ngram_index(tagger.output_layer) )
-        
+
+        # Validate that ngram_index in database matches the input ngram_index
+        db_layer_ngram_index = collection.get_layer_ngram_index_dict(tagger.output_layer)
+        self.assertEqual(db_layer_ngram_index, {"root": 2, "form": 2})
+
         # Try to remove whole layer : we get an exception because layer 
         # ngram table also exists
         with self.assertRaises( PgCollectionException ):
@@ -233,7 +241,7 @@ class TestLayerNgramQuery(unittest.TestCase):
 
         # Add indexes to layers
         collection.create_layer_index(layer1, index_type='ngram_index', ngram_index={"lemma": 2})
-        collection.create_layer_index(layer2, index_type='ngram_index', ngram_index={"partofspeech": 3})
+        collection.create_layer_index(layer2, index_type='ngram_index') # ngram_index will be retrieved automatically
 
         self.assertEqual(
             count_rows(self.storage, table_identifier=layer_table_identifier(self.storage, collection.name, layer1)), 2)
@@ -631,6 +639,9 @@ class TestCreateLayerNgramIndex(unittest.TestCase):
         self.assertFalse(collection.has_ngram_index('tokens'))
         collection.create_layer_ngram_index('tokens', ngram_index={'lower': 2, 'form': 1})
         self.assertTrue(collection.has_ngram_index('tokens'))
+        # Validate that ngram_index in database matches the input ngram_index
+        db_layer_ngram_index = collection.get_layer_ngram_index_dict('tokens')
+        self.assertEqual(db_layer_ngram_index, {'lower': 2, 'form': 1})
         ref_columns, ref_rows = self._ngram_rows(reference, 'tokens')
         columns, rows = self._ngram_rows(collection, 'tokens')
         self.assertEqual(columns, ref_columns)
@@ -664,6 +675,9 @@ class TestCreateLayerNgramIndex(unittest.TestCase):
         # ngram array index has been created
         ngrams_table = layer_ngrams_table_name(collection.name, 'tokens')
         self.assertTrue(index_exists(self.storage, get_index_name_hash('%s_%s' % (ngrams_table, 'lower'))))
+        # Validate that ngram_index in database matches the input ngram_index
+        db_layer_ngram_index = collection.get_layer_ngram_index_dict('tokens')
+        self.assertEqual(db_layer_ngram_index, {'lower': 2})
 
     def test_create_ngram_index_after_retagging(self):
         collection = self._make_collection()

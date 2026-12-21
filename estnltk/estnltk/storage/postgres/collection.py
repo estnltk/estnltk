@@ -3,7 +3,7 @@ import json
 import re
 import time
 from contextlib import contextmanager
-from typing import Sequence, Dict, Union
+from typing import Sequence, Dict, Union, Optional
 import warnings
 
 import pandas
@@ -450,7 +450,7 @@ class PgCollection:
                     # no exception, transaction in progress
                     self.storage.conn.commit()
 
-    def create_layer_index(self, layer_name:str, index_type:str='data', ngram_index:Dict[str, int]=None):
+    def create_layer_index(self, layer_name:str, index_type:str='data', ngram_index:Optional[Dict[str, int]]=None):
         """Create index for detached layer table.
         
            Although index can be created for empty layer table, it is recommended 
@@ -466,8 +466,11 @@ class PgCollection:
                     * 'data' -- creates an index over layer's spans or relations; 
                     * 'ngram_index' -- creates an index over n-gram data of the layer; 
                 ngram_index: Dict[str, int]
-                    Specifies n-gram data column names along with the corresponding n 
-                    values which will be indexed if index_type=='ngram_index'. 
+                    Optional. Specifies n-gram data column names along with the corresponding 
+                    n values which will be indexed if index_type=='ngram_index'. 
+                    If not provided, then ngram index is parsed from the comment of 
+                    the existing ngram table (only works with ngram indexes created 
+                    with estnltk's version 1.7.6+).
                     (default: None).
         """
         if not self.exists():
@@ -477,7 +480,11 @@ class PgCollection:
             raise ValueError("(!) index_type value must be one of the following {'data', 'ngram_index'}.")
         if index_type == 'ngram_index':
             if ngram_index is None:
-                raise ValueError("(!) ngram_index must be specified if index_type=='ngram_index'.")
+                # Attempt to parse layer_ngram index from the comment of the ngram table
+                ngram_index = self.get_layer_ngram_index_dict(layer_name)
+            if ngram_index is None:
+                raise ValueError("(!) Unable to get ngram_index from the ngram table comment. "+\
+                                 "Please provide ngram_index parameter.")
             elif not isinstance(ngram_index, dict) or (isinstance(ngram_index, dict) and \
                 not all(isinstance(k, str) and isinstance(v, int) for k,v in ngram_index.items())):
                 raise ValueError(f"(!) ngram_index must be Dict[str, int], not {type(ngram_index)}.")
@@ -2048,7 +2055,7 @@ class PgCollection:
         if len(ngram_index.keys()) == 0:
             raise ValueError(f"(!) ngram_index cannot be empty.")
         for k in ngram_index.keys():
-            if k.lower() in ['id', 'text_id', 'parent_id']:
+            if k.lower() in ['id', 'text_id', 'parent_id', 'ngram_index=']:
                 raise ValueError(f"(!) ngram_index cannot contain key {k!r}, as it overlaps with "+
                                  "a structural column of the table.")
         # Attempt to load the structure
@@ -2116,10 +2123,17 @@ class PgCollection:
                 cur.execute(q)
                 logger.debug(cur.query.decode())
 
+                # Create ngram_index json key
+                json_key_str = f'ngram_index='+\
+                    PgCollection._convert_ngram_index_to_json_string(ngram_index, 
+                                                     ordered_attribs=ngram_index_keys)
+
                 # Add comment to the layer table
                 q = SQL("COMMENT ON TABLE {} IS {};").format(
                         ngram_table_id,
-                        Literal('created by {} on {}'.format(self.storage.user, time.asctime())))
+                        Literal('created by {} on {} | {}'.format(self.storage.user, 
+                                                                  time.asctime(), 
+                                                                  json_key_str)))
                 cur.execute(q)
                 logger.debug(cur.query.decode())
                 
@@ -2206,6 +2220,51 @@ class PgCollection:
         if create_ngram_index:
             self.create_layer_index(layer_name, index_type='ngram_index', ngram_index=ngram_index)
 
+    @staticmethod
+    def _convert_ngram_index_to_json_string(ngram_index: Dict[str, int], ordered_attribs=None):
+        """Converts ngram_index to (non-ascii) json string that can be saved into database."""
+        assert ordered_attribs is None or set(ordered_attribs) == set(ngram_index.keys())
+        ordered = {k: ngram_index[k] for k in ordered_attribs} if ordered_attribs is not None else ngram_index
+        return json.dumps(ordered, ensure_ascii=False)
+
+    @staticmethod
+    def _restore_ngram_index_from_json_string(string_containing_index: str, infix='ngram_index='):
+        '''Attempts to parse json format ngram_index from the given `string_containing_index`. 
+           Note that the `string_containing_index` itself may not be fully json, but it should 
+           contain a json format ngram index that is following the substring `infix` (if the 
+           substring `infix` is missing, then ngram index won't be parsed). 
+           Returns parsed ngram index as a dict or, None if the ngram index could not be found 
+           (or parsed) from the `string_containing_index`. 
+        '''
+        assert isinstance( infix, str )
+        PAIR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"\s*:\s*(\d+)')
+        start_index = string_containing_index.find( infix )
+        if start_index > -1:
+            index_substring = string_containing_index[start_index:]
+            return { json.loads(f'"{key}"'): int(value)   # decode escapes in the key
+                     for key, value in PAIR_RE.findall(index_substring) }
+        else:
+            return None
+
+    def get_layer_ngram_index_dict(self, layer_name: str, omit_commit: bool=False) -> Optional[Dict[str, int]]:
+        '''Returns dictionary describing ngram index of the given layer. 
+           Ngram index dict specifies layer's attributes which have been indexed in the layer ngram 
+           table, along with the maximum lengths of the corresponding ngrams. 
+           Note that ngram_index information is saved as a comment of the layer ngram index table since 
+           estnltk's version 1.7.6, and this information was not recorded in earlier versions. 
+           Raises an exception if the layer or its ngram index does not exist, and returns None, if 
+           the layer ngram index information could not be read from the comment of the layer ngram 
+           index table.
+        '''
+        from estnltk.storage.postgres.pg_operations import get_table_comment
+        if not self.has_ngram_index(layer_name):
+            raise PgCollectionException(f"Layer {layer_name!r} does not have layer ngram index.")
+        ngram_table = layer_ngrams_table_name(self.name, layer_name)
+        table_comment = get_table_comment(self.storage, ngram_table, omit_commit=omit_commit)
+        if table_comment is None:
+            # No comment on this layer ngram table
+            return None
+        return PgCollection._restore_ngram_index_from_json_string(table_comment, infix='ngram_index=')
 
     # =================================================
     #   Layer retagging (changing existing layers)

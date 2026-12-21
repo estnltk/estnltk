@@ -163,6 +163,27 @@ def get_all_tables(storage, omit_commit: bool=False, view_based: bool=False):
     return tables
 
 
+def get_table_comment(storage, table_name, omit_commit: bool=False):
+    '''Fetches and returns comment of the given table from the database.'''
+    if storage.closed():
+        return None
+    result = None
+    with storage.conn.cursor() as c:
+        query = SQL("SELECT obj_description(c.oid, 'pg_class') AS comment "+\
+                    "FROM pg_catalog.pg_class c "+\
+                    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "+\
+                    "WHERE n.nspname = {schema} "+\
+                    "AND c.relname = {table_name}").format(schema=Literal(storage.schema), \
+                                                           table_name=Literal(table_name))
+        logger.debug(query.as_string(context=storage.conn))
+        c.execute( query )
+        result = c.fetchone()
+    if not omit_commit:
+        # make a commit to avoid 'idle in transaction' status
+        storage.conn.commit()
+    return result[0] if result is not None else result
+
+
 def get_total_size(storage, table_name_prefixes=None, omit_commit: bool=False):
     '''Finds a total size of tables in this storage, or, alternatively, 
        an aggregate size over tables prefixed with given table_name_prefixes. 
