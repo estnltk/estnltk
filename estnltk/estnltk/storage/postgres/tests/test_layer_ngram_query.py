@@ -49,7 +49,7 @@ class TestLayerNgramIndexTable(unittest.TestCase):
                 rows.append( row )
         return rows
 
-    def test_create_layer_ngram_table_smoke(self):
+    def test_create_layer_ngram_index_smoke(self):
         collection_name = get_random_collection_name()
         collection = self.storage.add_collection(collection_name)
         
@@ -61,22 +61,24 @@ class TestLayerNgramIndexTable(unittest.TestCase):
             collection_insert(text2, key=2)
 
         tagger = VabamorfTagger(disambiguate=False, output_layer='morph_layer')
-        # Create layer table
-        collection.add_layer(tagger.get_layer_template())
-        
+
+        # Create a layer without ngram index 
+        collection.create_layer(tagger=tagger)
+
         # Sanity check : layer does not have any ngram index yet
         self.assertFalse( collection.has_ngram_index(tagger.output_layer) )
+
+        # Create corresponding layer n-gram index (in a separate table)
+        collection.create_layer_ngram_index( tagger.output_layer, \
+                                             ngram_index={"lemma": 2, "partofspeech": 3} )
         
-        # Create layer ngram index table
-        collection.add_layer_ngram_index(tagger.output_layer, 
-                                         ngram_index={"lemma": 2, "partofspeech": 2})
-        
-        # Sanity check : the ngram index should now exist
+        # Sanity check : the ngram index table should now exist
         self.assertTrue( collection.has_ngram_index(tagger.output_layer) )
         
-        # Validate that ngram index cannot be added twice
+        # Validate that ngram index cannot be added twice (if overwrite=False)
         with self.assertRaises( PgCollectionException ):
-            collection.add_layer_ngram_index(tagger.output_layer, ngram_index={"lemma": 2})
+            collection.create_layer_ngram_index( tagger.output_layer, \
+                                                 ngram_index={"lemma": 2} )
 
         # Remove ngram index
         drop_layer_ngrams_table(self.storage, collection_name, tagger.output_layer)
@@ -86,11 +88,13 @@ class TestLayerNgramIndexTable(unittest.TestCase):
         
         # Validate that ngram index cannot be added with wrong attribute names 
         with self.assertRaises( PgCollectionException ):
-            collection.add_layer_ngram_index(tagger.output_layer, ngram_index={"random_attribute": 2})
-        
-        # Create layer ngram index table
-        collection.add_layer_ngram_index(tagger.output_layer, ngram_index={"root": 2, "form": 2})
-        
+            collection.create_layer_ngram_index( tagger.output_layer, \
+                                                 ngram_index={"random_attribute": 2} )
+
+        # Create layer ngram index index
+        collection.create_layer_ngram_index( tagger.output_layer, \
+                                             ngram_index={"root": 2, "form": 2} )
+
         # Sanity check : the ngram index should now exist
         self.assertTrue( collection.has_ngram_index(tagger.output_layer) )
         
@@ -106,15 +110,7 @@ class TestLayerNgramIndexTable(unittest.TestCase):
 
         # Sanity check : the layer does not have ngram index anymore
         self.assertFalse( layer_ngrams_table_exists(self.storage, collection_name, tagger.output_layer) )
-        
-        # Create a layer without ngram index 
-        collection.create_layer(tagger=tagger)
-        
-        # Try to add ngram index to a non-empty layer : 
-        # currently not implemented, throws and exception
-        with self.assertRaises( Exception ):
-            collection.add_layer_ngram_index(tagger.output_layer, ngram_index={"lemma": 2})
-        
+
         # Clean-up
         self.storage.delete_collection(collection.name)
 
@@ -207,8 +203,13 @@ class TestLayerNgramQuery(unittest.TestCase):
         tagger1 = VabamorfTagger(disambiguate=False, output_layer=layer1)
         tagger2 = VabamorfTagger(disambiguate=False, output_layer=layer2)
 
-        collection.create_layer(tagger=tagger1, ngram_index={"lemma": 2})
-        collection.create_layer(tagger=tagger2, ngram_index={"partofspeech": 3})
+        # Create layers
+        collection.create_layer(tagger=tagger1)
+        collection.create_layer(tagger=tagger2)
+
+        # Create corresponding layer n-gram indexes, in a separate table 
+        collection.create_layer_ngram_index( tagger1.output_layer, ngram_index={"lemma": 2} )
+        collection.create_layer_ngram_index( tagger2.output_layer, ngram_index={"partofspeech": 3} )
 
         # Add indexes to layers
         collection.create_layer_index(layer1, index_type='ngram_index', ngram_index={"lemma": 2})
@@ -322,8 +323,13 @@ class TestLayerNgramQuery(unittest.TestCase):
         tagger1 = VabamorfTagger(disambiguate=False, output_layer=layer_w_lemma_ngrams)
         tagger2 = VabamorfTagger(disambiguate=False, output_layer=layer_pos_lemma_ngrams)
 
-        collection.create_layer(tagger=tagger1, ngram_index={"lemma": 2})
-        collection.create_layer(tagger=tagger2, ngram_index={"partofspeech": 3})
+        # Create layers
+        collection.create_layer(tagger=tagger1)
+        collection.create_layer(tagger=tagger2)
+
+        # Create corresponding layer n-gram indexes
+        collection.create_layer_ngram_index( tagger1.output_layer, ngram_index={"lemma": 2} )
+        collection.create_layer_ngram_index( tagger2.output_layer, ngram_index={"partofspeech": 3} )
 
         # Add indexes to layers
         collection.create_layer_index(layer_w_lemma_ngrams, index_type='ngram_index', ngram_index={"lemma": 2})
@@ -424,12 +430,14 @@ class TestLayerNgramQuery(unittest.TestCase):
         sixth_number_tagger = ModuleRemainderNumberTagger('sixth_numbers', 6, 0, 
                                                           parent_layer='even_numbers',
                                                           force_str_values=True)
-        collection.create_layer( tagger=even_number_tagger,   
-                                 sparse=True, 
-                                 ngram_index={'normalized': 2} )
-        collection.create_layer( tagger=sixth_number_tagger, 
-                                 sparse=True, 
-                                 ngram_index={'normalized': 2} )
+
+        # Create layers
+        collection.create_layer( tagger=even_number_tagger, sparse=True )
+        collection.create_layer( tagger=sixth_number_tagger, sparse=True )
+
+        # Create corresponding layer n-gram indexes
+        collection.create_layer_ngram_index( even_number_tagger.output_layer, ngram_index={'normalized': 2} )
+        collection.create_layer_ngram_index( sixth_number_tagger.output_layer, ngram_index={'normalized': 2} )
 
         # Add indexes to layers
         collection.create_layer_index('even_numbers', index_type='ngram_index', ngram_index={'normalized': 2})

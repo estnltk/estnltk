@@ -235,9 +235,6 @@ class TestCreateLayerNgramIndex(unittest.TestCase):
         columns, rows = self._ngram_rows(collection, 'tokens')
         self.assertEqual(columns, ['id', 'text_id', 'form'])
         self.assertIn('Esimene-lause', rows[0]['form'])
-        # add_layer_ngram_index still refuses non-empty layers
-        with self.assertRaises(PgCollectionException):
-            collection.add_layer_ngram_index('tokens', ngram_index={'lower': 1}, overwrite=True)
         # Invalid arguments / layers
         with self.assertRaises(PgCollectionException):
             collection.create_layer_ngram_index('tokens', ngram_index={'missing_attr': 2}, overwrite=True)
