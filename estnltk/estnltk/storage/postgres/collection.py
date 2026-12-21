@@ -901,7 +901,6 @@ class PgCollection:
 
     # =================================================
     #   Layer tagging (creation of new layers)         
-    #   (incl building N-gram index for a layer)       
     # =================================================
     #
     #  Tagging workflow for detached layers:
@@ -1825,7 +1824,7 @@ class PgCollection:
                     conn.commit()
             
         if no_errors:
-                logger.info('{!r} layers created'.format(tagger.output_layers))
+            logger.info('{!r} layers created'.format(tagger.output_layers))
 
     def create_layers_block(self, tagger, block, data_iterator=None, query_length_limit=5000000, mode=None):
         """Creates a block of multiple layers using the given multi-layer `tagger`.
@@ -2222,7 +2221,7 @@ class PgCollection:
 
     @staticmethod
     def _convert_ngram_index_to_json_string(ngram_index: Dict[str, int], ordered_attribs=None):
-        """Converts ngram_index to (non-ascii) json string that can be saved into database."""
+        """Converts ngram_index to (unicode) json string that can be saved into database."""
         assert ordered_attribs is None or set(ordered_attribs) == set(ngram_index.keys())
         ordered = {k: ngram_index[k] for k in ordered_attribs} if ordered_attribs is not None else ngram_index
         return json.dumps(ordered, ensure_ascii=False)
