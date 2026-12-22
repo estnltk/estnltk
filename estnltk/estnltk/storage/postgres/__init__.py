@@ -25,13 +25,13 @@ Example usage:
 
     # search using layer attributes
     q = LayerQuery('morph_analysis', lemma='laulma')
-    for key, txt in collection.select(table, query=q):
+    for key, txt in collection.select(layers=['morph_analysis'], query=q):
         print(key, txt)
 
     # search using composite query
     q = (LayerQuery('morph_analysis', lemma='ööbik') | LayerQuery('morph_analysis', lemma='öökull')) &
          LayerQuery('morph_analysis', lemma='laulma')
-    for key, txt in collection.select(table, query=q):
+    for key, txt in collection.select(layers=['morph_analysis'], query=q):
         print(key, txt)
     
     # close connection

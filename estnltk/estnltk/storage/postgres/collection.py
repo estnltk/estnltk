@@ -125,7 +125,8 @@ class PgCollection:
     =================
     If you insert Text objects with layers, these layers become "attached 
     layers", meaning that they are stored in the same table as Text objects, 
-    and these layers will always be retrieved with Text objects.
+    and these layers will be retrieved with Text objects in a single document 
+    access (see below for details).
     Note that attached layers are determined on the insertion of the first 
     Text: all the following inserted Text objects must have the same layers
     as the first Text.
