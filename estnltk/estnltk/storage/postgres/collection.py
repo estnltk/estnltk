@@ -945,8 +945,7 @@ class PgCollection:
         the layer is already present or the database schema is in an inconsistent 
         state. 
         One should set create_index only if one plans to search specific elements 
-        from the layer. The ngram index speeds up search of element combinations. 
-        This is useful when one uses phase grammars.
+        from the layer. 
 
         Args:
             layer_template: Union[Layer, RelationLayer]
@@ -1995,6 +1994,8 @@ class PgCollection:
         """
         Creates layer ngram index for an existing detached or fragmented layer of this 
         collection, and fills the index with ngram fingerprints of the layer's data. 
+        The ngram index speeds up search of element combinations. This is useful when 
+        one uses phrase grammars.
         
         Use this method to add ngram index to a layer that already contains data, e.g. 
         after the layer has been created, retagged (retagging deletes the old ngram index), 
@@ -2039,7 +2040,7 @@ class PgCollection:
                 by the length of last buffer insert
         """
         # ===================================
-        #  validate_layer_ngram_index_args   
+        #  validate layer ngram index args   
         # ===================================
         if not self.exists():
             raise PgCollectionException('collection {!r} does not exist'.format(self.name))
@@ -2084,7 +2085,7 @@ class PgCollection:
                                          "create ngram index. Finish or abort retagging first, then "+\
                                          "create ngram index.")
         # ====================================
-        #  handle_existing_layer_ngram_index  
+        #  handle existing layer ngram index  
         # ====================================
         if self.has_ngram_index(layer_name):
             if not overwrite:
@@ -2095,7 +2096,7 @@ class PgCollection:
                 drop_layer_ngrams_table(self.storage, self.name, layer_name)
                 logger.info('overwrite mode: deleted existing layer ngrams table.')
         # ====================================
-        #  create_layer_ngram_index_table     
+        #  create layer ngram index table     
         # ====================================
         ngram_index_keys = tuple(ngram_index.keys())
         ngram_table_id = layer_ngrams_table_identifier(self.storage, self.name, layer_name)
@@ -2152,7 +2153,7 @@ class PgCollection:
                     # no exception, transaction in progress
                     conn.commit()
         # ====================================
-        #  fill_layer_ngram_index_table       
+        #  fill layer ngram index table       
         # ====================================
         conn = self.storage.conn
         conn.commit()
