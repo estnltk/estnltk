@@ -3,7 +3,7 @@ import json
 import re
 import time
 from contextlib import contextmanager
-from typing import Sequence, Dict, Union
+from typing import Sequence, Dict, Union, Optional
 import warnings
 
 import pandas
@@ -16,6 +16,7 @@ from estnltk_core import Layer
 from estnltk_core import RelationLayer
 from estnltk_core.taggers import RelationTagger
 from estnltk_core.taggers import MultiLayerTagger
+from estnltk_core.taggers import Retagger
 from estnltk.converters import dict_to_layer
 from estnltk.converters import dict_to_text
 from estnltk.converters import layer_to_dict
@@ -39,10 +40,17 @@ from estnltk.storage.postgres import layer_ngrams_table_identifier
 from estnltk.storage.postgres import structure_table_exists
 from estnltk.storage.postgres import structure_table_identifier
 from estnltk.storage.postgres import table_exists
-from estnltk.storage.postgres import layer_ngrams_table_table_exists
+from estnltk.storage.postgres import layer_ngrams_table_exists
 from estnltk.storage.postgres import get_index_name_hash
 from estnltk.storage.postgres import check_layer_name
+from estnltk.storage.postgres import index_exists
+from estnltk.storage.postgres import collection_table_identifier
+from estnltk.storage.postgres import retagged_layer_table_name
+from estnltk.storage.postgres import retagged_layer_table_identifier
+from estnltk.storage.postgres import retagged_layer_table_exists
+from estnltk.storage.postgres import retagged_structure_table_identifier
 from estnltk.storage.postgres.queries.missing_layer_query import MissingLayerQuery
+from estnltk.storage.postgres.queries.missing_layer_query import MissingRetaggedLayerQuery
 from estnltk.storage.postgres.queries.slice_query import SliceQuery
 
 
@@ -59,6 +67,7 @@ class PgCollection:
     Allows to:
     * insert Text objects along with metadata and attached layers;
     * insert detached layers (incl. parallelization of layer creation via blocks);
+    * retag (change) existing detached layers (incl. parallelization via blocks);
     * query/iterate metadata of the collection;
     * query/iterate over Text objects and their layers;
     * export json layer content into a database table;
@@ -162,6 +171,36 @@ class PgCollection:
     
     Analogously to `create_layer_block()`, there is a method `create_layers_block()` 
     for tagging blocks of multiple layers. 
+
+    Retagging layers
+    ====================
+    An existing detached layer can be changed with a Retagger via the method 
+    retag_layer:
+
+            # Retag (change) an existing layer
+            assert isinstance(retagger, Retagger)
+            collection.retag_layer( retagger )
+
+    The retagged layer is written into a separate table, which replaces the 
+    old layer table once all documents have been retagged. Layers that have 
+    dependent layers (layers that use them as parent or enveloping layer) 
+    cannot be retagged. Use the parameter `sparse` to change sparsity of the 
+    layer. If the structure of the layer changes (e.g. retagger adds or 
+    removes attributes), this must be reflected in retagger.output_attributes. 
+
+    Retagging can also be parallelized via blocks. First, start the retagging 
+    (only once), and then retag blocks (each block in a separate process/
+    database connection):
+
+            collection.start_retagging( retagger, n_blocks=2 )
+            # first process
+            collection.retag_layer_block( retagger, (2, 0) )
+            # second process
+            collection.retag_layer_block( retagger, (2, 1) )
+
+    Once all blocks have been completed, the retagging is finished automatically. 
+    Use finish_retagging( layer_name ) to finish the retagging manually, and 
+    abort_retagging( layer_name ) to discard an unfinished retagging. 
 
     Single document access
     =======================
@@ -411,7 +450,7 @@ class PgCollection:
                     # no exception, transaction in progress
                     self.storage.conn.commit()
 
-    def create_layer_index(self, layer_name:str, index_type:str='data', ngram_index:Dict[str, int]=None):
+    def create_layer_index(self, layer_name:str, index_type:str='data', ngram_index:Optional[Dict[str, int]]=None):
         """Create index for detached layer table.
         
            Although index can be created for empty layer table, it is recommended 
@@ -427,8 +466,11 @@ class PgCollection:
                     * 'data' -- creates an index over layer's spans or relations; 
                     * 'ngram_index' -- creates an index over n-gram data of the layer; 
                 ngram_index: Dict[str, int]
-                    Specifies n-gram data column names along with the corresponding n 
-                    values which will be indexed if index_type=='ngram_index'. 
+                    Optional. Specifies n-gram data column names along with the corresponding 
+                    n values which will be indexed if index_type=='ngram_index'. 
+                    If not provided, then ngram index is parsed from the comment of 
+                    the existing ngram table (only works with ngram indexes created 
+                    with estnltk's version 1.7.6+).
                     (default: None).
         """
         if not self.exists():
@@ -438,7 +480,11 @@ class PgCollection:
             raise ValueError("(!) index_type value must be one of the following {'data', 'ngram_index'}.")
         if index_type == 'ngram_index':
             if ngram_index is None:
-                raise ValueError("(!) ngram_index must be specified if index_type=='ngram_index'.")
+                # Attempt to parse layer_ngram index from the comment of the ngram table
+                ngram_index = self.get_layer_ngram_index_dict(layer_name)
+            if ngram_index is None:
+                raise ValueError("(!) Unable to get ngram_index from the ngram table comment. "+\
+                                 "Please provide ngram_index parameter.")
             elif not isinstance(ngram_index, dict) or (isinstance(ngram_index, dict) and \
                 not all(isinstance(k, str) and isinstance(v, int) for k,v in ngram_index.items())):
                 raise ValueError(f"(!) ngram_index must be Dict[str, int], not {type(ngram_index)}.")
@@ -852,7 +898,31 @@ class PgCollection:
         for i, t in self.select(layers=[layer], **kwargs):
             counter.update(t[layer].count_values(attr))
         return counter
-        
+
+    # =================================================
+    #   Layer tagging (creation of new layers)         
+    # =================================================
+    #
+    #  Tagging workflow for detached layers:
+    #   1) add_layer(...) registers the tagging of a layer in the 
+    #      structure table ({collection}__structure), and creates 
+    #      an empty layer table ({collection}__{layer}__{layer_type});
+    #   2) create_layer_block(...) (one or more parallel workers) applies the
+    #      tagger for creating layers and writes results into the layer table. 
+    #      Every processed Text gets a row in the layer table (except for 
+    #      sparse layers, where empty layers are excluded from the table);
+    #   3) create_layers_block(...) (one or more parallel workers) applies a 
+    #      multi-layer tagger for creating layers and writing simultaneously 
+    #      into multiple layer tables. 
+    #  create_layer(...) performs single layer tagging using a single worker. 
+    #  create_layers(...) performs multi-layer tagging using a single worker. 
+    #
+    #  Tagging workflow for fragmented layers:
+    #  create_fragmented_layer(...) performs a fragmented layer tagging using 
+    #      a single worker. While detached layer tables store at maximum one 
+    #      layer per processed Text, fragmented layer tables can store multiple 
+    #      layer instances per processed Text. 
+    #
 
     def add_layer(self, layer_template: Union[Layer, RelationLayer],
                         layer_type: str = 'detached',
@@ -875,8 +945,7 @@ class PgCollection:
         the layer is already present or the database schema is in an inconsistent 
         state. 
         One should set create_index only if one plans to search specific elements 
-        from the layer. The ngram index speeds up search of element combinations. 
-        This is useful when one uses phase grammars.
+        from the layer. 
 
         Args:
             layer_template: Union[Layer, RelationLayer]
@@ -893,14 +962,17 @@ class PgCollection:
             create_index: bool
                 Whether to create an index on json column (default: False)
             ngram_index: Dict[str, int]
-                Optional. Specifies layer's attributes for which to create an 
-                ngram index columns. For instance, {'attr_a': 2} creates a bigram 
-                index column for 'attr_a', and {'attr_b': 3} creates a trigram 
-                index column for 'attr_b'. If not specified, the no ngram index 
+                (deprecated) Optional. Specifies layer's attributes for which to 
+                create an ngram index columns. If not specified, the no ngram index 
                 columns are created for this layer. 
+                This parameter deprecated. Will be removed in a future version, 
+                please use ``create_layer_ngram_index`` for creating ngram index. 
                 (default: None).
             create_ngram_index: bool
-                Whether to create an array index over columns specified in ngram_index. 
+                (deprecated) Whether to create an array index over columns specified in 
+                ngram_index. This parameter deprecated. Will be removed in a future 
+                version, please use ``create_layer_ngram_index`` for creating ngram 
+                index. 
                 (default: False) 
             sparse: bool
                 Whether the layer table is created as a sparse tabel which means
@@ -916,9 +988,6 @@ class PgCollection:
         if isinstance( layer_template, RelationLayer ) and self.version < '4.0':
             raise PgCollectionException( ("Relation layers cannot be added in collection version {!r}. "+\
                                           "Version 4.0+ is required.").format(self.version) )
-
-        if isinstance( layer_template, RelationLayer ) and ngram_index is not None:
-            raise NotImplementedError("Adding relation layer with ngram_index not implemented.")
 
         if not isinstance( layer_template, (Layer, RelationLayer) ):
             raise TypeError('(!) layer_template must be an instance of Layer or RelationLayer')
@@ -943,8 +1012,11 @@ class PgCollection:
         if self.layers is not None and layer_template.name in self.layers:
             raise PgCollectionException("The {!r} layer already exists.".format(layer_template.name))
 
-        if create_ngram_index and ngram_index is None:
-            raise ValueError('(!) Cannot create ngram index if parameter ngram_index is not specified.')
+        if create_ngram_index or ngram_index is not None:
+            warnings.warn('(!) Creating layer ngram index tables via add_layer(...) method is '+\
+                          'deprecated, setting create_ngram_index and ngram_index has no effect '
+                          'here. Please use `create_layer_ngram_index` for creating ngram index. '+\
+                          'This can be done after the layer insertion has been completed.')
 
         conn = self.storage.conn
         conn.commit()
@@ -1043,148 +1115,9 @@ class PgCollection:
 
         logger.info('{} layer {!r} created from template'.format(layer_type, layer_template.name))
         
-        # create separate table for ngram index
-        if ngram_index is not None:
-            self.add_layer_ngram_index(layer_template.name, ngram_index=ngram_index)
-        
         # create jsonb index
         if create_index:
             self.create_layer_index(layer_template.name, index_type='data')
-        
-        # create ngram array index
-        if create_ngram_index:
-            self.create_layer_index(layer_template.name, index_type='ngram_index', ngram_index=ngram_index)
-
-
-    def add_layer_ngram_index(self, layer_name: str, ngram_index: Dict[str, int], overwrite: bool=False) -> None:
-        """
-        Adds layer ngram index to detached or fragmented layer of this collection. 
-        Use this method to create an empty layer ngram index table that will be filled in 
-        with data later. 
-        
-        Important: normally, this method will be called inside collection.add_layer(...) 
-        upon creating a new layer table, and you do not need to call it by yourself. 
-        If you call it after you've already added some data to the layer, it will raise 
-        an exception. 
-
-        Args:
-            layer_name: str
-                A name of detached or fragmented layer to which ngram index is added. 
-                Note that the layer must already be registered in collection's structure, 
-                and the corresponding layer table must exist. 
-            ngram_index: Dict[str, int]
-                Specifies layer's attributes for which to create ngram index, along with 
-                the maximum lengths of the corresponding ngrams. 
-                For instance, {'attr_a': 2} creates unigrams and bigrams index column for 
-                'attr_a', and {'attr_b': 3} creates unigrams, bigrams and trigrams index 
-                column for 'attr_b'. 
-            overwrite: bool
-                Whether an existing layer ngram index table will be deleted before creating 
-                a new table. If not set and there is an existing layer ngram index for this 
-                layer, then an exception will be raised.
-                Default: False.
-        """
-        if not self.exists():
-            raise PgCollectionException('collection {!r} does not exist'.format(self.name))
-        self.storage.raise_if_view_based('add_layer_ngram_index')
-        if layer_name is None:
-            raise ValueError("(!) layer_name must be specified.")
-        if ngram_index is None:
-            raise ValueError("(!) ngram_index must be specified.")
-        elif not isinstance(ngram_index, dict) or (isinstance(ngram_index, dict) and \
-           not all(isinstance(k, str) and isinstance(v, int) for k,v in ngram_index.items())):
-            raise ValueError(f"(!) ngram_index must be Dict[str, int], not {type(ngram_index)}.")
-        if len(ngram_index.keys()) == 0:
-            raise ValueError(f"(!) ngram_index cannot be empty.")
-        for k in ngram_index.keys():
-            if k.lower() in ['id', 'text_id', 'parent_id']:
-                raise ValueError(f"(!) ngram_index cannot contain key {k!r}, as it overlaps with "+
-                                 "a structural column of the table.")
-        # Attempt to load the structure
-        if layer_name not in self._structure:
-            self.refresh()
-        if layer_name not in self._structure:
-            # Note: at this point, the structure should already exist
-            # ( created by add_layer(...) function )
-            raise PgCollectionException(("Layer {!r} is missing from collection's structure. " + \
-                                         "Use collection.add_layer(...) to update the structure " + \
-                                         "before using this method.").format(layer_name))
-        if self.is_relation_layer(layer_name):
-            raise NotImplementedError(f'cannot add ngram index to the relation layer {layer_name!r}.')
-        layer_struct = self._structure[layer_name]
-        layer_type = layer_struct.get('layer_type')
-        if layer_type not in ['fragmented', 'detached']: 
-            raise NotImplementedError(f'cannot add ngram index to the {layer_type} layer {layer_name!r}.')
-        # Validate the structure
-        for attr in ngram_index.keys():
-            if attr not in layer_struct['attributes']:
-                raise PgCollectionException(f"Cannot add ngram index: layer {layer_name!r} does not have "+\
-                                            f"attribute {attr!r}. "+\
-                                            f"Existing attributes: {layer_struct['attributes']!r}.")
-        # Validate that the layer is empty
-        if layer_type == 'fragmented':
-            layer_table_name_str = fragment_table_name(self.name, layer_name)
-        else:
-            layer_table_name_str = layer_table_name(self.name, layer_name)
-        layer_table_identifier_str = pg.table_identifier(self.storage, layer_table_name_str)
-        if not is_empty(self.storage, table_identifier=layer_table_identifier_str):
-            raise PgCollectionException(f"Cannot add ngram index: layer {layer_name!r} is not empty. ")
-        # Finally, check for existence of the ngram index table
-        if self.has_ngram_index(layer_name):
-            if not overwrite:
-                raise PgCollectionException(f"Layer {layer_name!r} already has layer ngram index. " +\
-                                            "If you want to delete the old ngram index and " +\
-                                            "start a new one, then set overwrite=True. ")
-            else:
-                drop_layer_ngrams_table(self.storage, self.name, layer_name)
-                logger.info('overwrite mode: deleted existing layer ngrams table.')
-        conn = self.storage.conn
-        conn.commit()
-        conn.autocommit = False
-        with conn.cursor() as cur:
-            try:
-                # create layer ngrams index table
-                q = ('CREATE TABLE {layer_ngrams_identifier} ('
-                     'id SERIAL PRIMARY KEY, '
-                     '%(parent_col)s'
-                     'text_id int NOT NULL '
-                     '%(ngram_cols)s);')
-                ngram_cols = ", %s" % ",".join(["%s text[]" % Identifier(column).as_string(self.storage.conn)
-                                                              for column in ngram_index])
-                if (layer_type == 'fragmented'):
-                    parent_col = "parent_id int NOT NULL,"
-                else:
-                    parent_col = ""
-                q %= {"parent_col": parent_col, "ngram_cols": ngram_cols}
-
-                layer_ngrams_identifier = layer_ngrams_table_identifier(self.storage, self.name, layer_name)
-                q = SQL(q).format(layer_ngrams_identifier=layer_ngrams_identifier)
-                cur.execute(q)
-                logger.debug(cur.query.decode())
-
-                # Add comment to the layer table
-                q = SQL("COMMENT ON TABLE {} IS {};").format(
-                        layer_ngrams_identifier,
-                        Literal('created by {} on {}'.format(self.storage.user, time.asctime())))
-                cur.execute(q)
-                logger.debug(cur.query.decode())
-                
-                # create text_id index
-                layer_table = layer_ngrams_table_name(self.name, layer_name)
-                cur.execute(SQL(
-                    "CREATE INDEX {index} ON {layer_table} (text_id);").format(
-                    index=Identifier( get_index_name_hash('%s__text_id' % layer_table) ),
-                    layer_table=layer_ngrams_identifier))
-                logger.debug(cur.query.decode())
-
-            except Exception as table_creation_error:
-                conn.rollback()
-                raise PgCollectionException("can't add ngram index table to layer {!r}".format(layer_name)) from table_creation_error
-            finally:
-                if conn.status == STATUS_BEGIN:
-                    # no exception, transaction in progress
-                    conn.commit()
-        logger.info('{!r} ngram index table created.'.format(layer_name))
 
 
     def create_fragmented_layer(self, tagger=None, fragmenter:callable=None, layer_template:Layer=None, \
@@ -1276,7 +1209,6 @@ class PgCollection:
             raise PgCollectionException("Creating relation layers is not supported in collection version {!r}.".format(self.version))
         if create_relation_layer and ngram_index:
             raise NotImplementedError("Creating relation layers with ngram_index not implemented.")
-        
         logger.info('collection: {!r}'.format(self.name))
         if self._is_empty:
             raise PgCollectionException("can't add fragmented layer {!r}, the collection is empty".format(layer_name))
@@ -1293,18 +1225,11 @@ class PgCollection:
         extra_columns = []
         if meta_columns:
             extra_columns.extend(meta_columns)
-        ngram_index_table_id = None
-        ngram_index_columns = None
-        if ngram_index is not None:
-            ngram_index_table_id = layer_ngrams_table_identifier(self.storage, self.name, layer_name)
-            ngram_index_columns = ("id", "parent_id", "text_id")
-            ngram_index_columns += tuple(ngram_index.keys())
         columns = ["id", "parent_id", "text_id", "data"] + extra_columns
 
         # Add layer table and structure
         layer_template = layer_template if layer_template is not None else tagger.get_layer_template()
-        self.add_layer(layer_template, layer_type='fragmented', meta=meta, create_index=create_index, 
-                       ngram_index=ngram_index, sparse=False)
+        self.add_layer(layer_template, layer_type='fragmented', meta=meta, create_index=create_index, sparse=False)
 
         no_errors = True
         conn = self.storage.conn
@@ -1316,10 +1241,6 @@ class PgCollection:
                 conn.autocommit = False
                 fragment_id = 0
                 fragment_table_id = layer_table_identifier(self.storage, self.name, layer_name, layer_type='fragmented')
-                if ngram_index is not None:
-                    ngram_index_buffered_inserter = \
-                        BufferedTableInsert(conn, ngram_index_table_id, columns=ngram_index_columns, \
-                                                  query_length_limit=query_length_limit )
                 with BufferedTableInsert(conn, fragment_table_id, columns=columns, query_length_limit=query_length_limit) \
                                                                                 as buffered_inserter:
                     for row in data_iterator:
@@ -1341,11 +1262,6 @@ class PgCollection:
                                 layer_json = layer_to_json(layer)
                                 values = [fragment_id, parent_layer_id, text_id, layer_json] + extra_data
                                 buffered_inserter.insert( values )
-                                if ngram_index is not None:
-                                    ngram_values = [fragment_id, parent_layer_id, text_id]
-                                    ngram_values.extend([create_ngram_fingerprint_index(layer, attr, n)
-                                                                         for attr, n in ngram_index.items()])
-                                    ngram_index_buffered_inserter.insert( values )
                                 fragment_id += 1
                         else:
                             for record in row_mapper(row):
@@ -1358,11 +1274,6 @@ class PgCollection:
                                     extra_data.extend( layer.meta[k] for k in meta_columns )
                                 values = [fragment_id, parent_layer_id, text_id, layer_json] + extra_data
                                 buffered_inserter.insert( values )
-                                if ngram_index is not None:
-                                    ngram_values = [fragment_id, parent_layer_id, text_id]
-                                    ngram_values.extend([create_ngram_fingerprint_index(layer, attr, n)
-                                                               for attr, n in ngram_index.items()])
-                                    ngram_index_buffered_inserter.insert( values )
                                 fragment_id += 1
             except Exception as layer_creation_error:
                 no_errors = False
@@ -1385,6 +1296,12 @@ class PgCollection:
         if no_errors:
             logger.info('fragmented layer created: {!r}'.format(layer_name))
             logger.debug('inserted {!r} layers into {!r}.'.format(fragment_id, layer_name))
+
+        if ngram_index is not None:
+            # Add ngram index to the layer (recorded into separate table)
+            self.create_layer_ngram_index(layer_name, ngram_index=ngram_index, overwrite=False, 
+                                          create_ngram_index=False, progressbar=progressbar, 
+                                          query_length_limit=query_length_limit)
 
 
     def create_layer(self, layer_template=None, data_iterator=None, row_mapper=None, tagger=None,
@@ -1469,7 +1386,6 @@ class PgCollection:
             isinstance(layer_template, RelationLayer) or isinstance(tagger, RelationTagger)
         if create_relation_layer and self.version < '4.0':
             raise PgCollectionException("Creating relation layers is not supported in collection version {!r}.".format(self.version))
-        
         if create_relation_layer and ngram_index:
             raise NotImplementedError("Creating relation layers with ngram_index not implemented.")
 
@@ -1496,6 +1412,14 @@ class PgCollection:
         if self._is_empty:
             raise PgCollectionException("can't add detached layer {!r}, the collection is empty".format(layer_name))
         if self.has_layer(layer_name):
+            if mode in ['overwrite', 'append']:
+                # Check retagging status
+                retagging_structure = self._structure.load_retagging_structure()
+                affected_by_retagging = PgCollection._get_layers_affected_by_retagging(retagging_structure)
+                if layer_name in affected_by_retagging:
+                    status_msg = affected_by_retagging[layer_name]
+                    raise PgCollectionException(f"{status_msg.capitalize()}, "+\
+                                                f"cannot append or overwrite {layer_name!r}.")
             if mode == 'overwrite':
                 logger.info("overwriting output layer: {!r}".format(layer_name))
                 self.delete_layer(layer_name=layer_name, cascade=True)
@@ -1523,20 +1447,10 @@ class PgCollection:
         if meta_columns:
             extra_columns.extend(meta_columns)
 
-        ngram_index_keys = None
-        ngram_index_table_id = None
-        ngram_index_columns = None
-        if ngram_index is not None:
-            ngram_index_table_id = layer_ngrams_table_identifier(self.storage, self.name, layer_name)
-            ngram_index_columns = ("id", "text_id")
-            ngram_index_keys = tuple(ngram_index.keys())
-            ngram_index_columns += ngram_index_keys
-
         # Add layer table and structure
         if mode in {'new', 'overwrite'}:
             layer_template = layer_template if layer_template is not None else tagger.get_layer_template()
-            self.add_layer(layer_template, layer_type='detached', meta=meta, create_index=create_index, 
-                           ngram_index=ngram_index, sparse=sparse)
+            self.add_layer(layer_template, layer_type='detached', meta=meta, create_index=create_index, sparse=sparse)
 
         conn = self.storage.conn
         conn.commit()
@@ -1545,14 +1459,9 @@ class PgCollection:
         no_errors = True
         with conn.cursor() as c:
             collection_text_id = None
-            ngram_index_buffered_inserter = None
             try:
                 # insert data
                 logger.info('inserting data into the {!r} layer table'.format(layer_name))
-                if ngram_index is not None:
-                    ngram_index_buffered_inserter = \
-                        BufferedTableInsert(conn, ngram_index_table_id, columns=ngram_index_columns, \
-                                                  query_length_limit=query_length_limit )
                 with CollectionDetachedLayerInserter( self, layer_name, extra_columns=extra_columns, 
                                                       query_length_limit=query_length_limit,
                                                       sparse=sparse ) as buffered_inserter:
@@ -1568,15 +1477,6 @@ class PgCollection:
                             extra_values.extend(record.meta[k] for k in meta_columns)
 
                         buffered_inserter.insert(layer, collection_text_id, key=collection_text_id, extra_data=extra_values)
-                        
-                        if ngram_index is not None:
-                            ngram_values = [collection_text_id, collection_text_id]
-                            ngram_values.extend([create_ngram_fingerprint_index(layer=layer,
-                                                                                attribute=attr,
-                                                                                n=ngram_index[attr])
-                                                               for attr in ngram_index_keys])
-
-                            ngram_index_buffered_inserter.insert( ngram_values )
 
             except Exception as layer_creation_error:
                 no_errors = False
@@ -1591,14 +1491,19 @@ class PgCollection:
                 conn.rollback()
                 raise
             finally:
-                if ngram_index_buffered_inserter is not None:
-                    ngram_index_buffered_inserter.close()
                 if conn.status == STATUS_BEGIN:
                     # no exception, transaction in progress
                     conn.commit()
         
         if no_errors:
             logger.info('layer created: {!r}'.format(layer_name))
+
+        if ngram_index is not None:
+            # Add ngram index to the layer (recorded into separate table)
+            self.create_layer_ngram_index(layer_name, ngram_index=ngram_index, 
+                                          overwrite=(mode == 'overwrite'), 
+                                          create_ngram_index=False, progressbar=progressbar, 
+                                          query_length_limit=query_length_limit)
 
     def create_layer_block(self, tagger, block, data_iterator=None, meta=None, query_length_limit=5000000, mode=None):
         """Creates a layer block.
@@ -1838,8 +1743,16 @@ class PgCollection:
         # Validate output layers according to the mode.
         # In case of overwrite mode, remove old layer tables
         deletable_layers = []
+        retagging_structure = self._structure.load_retagging_structure()
+        affected_by_retagging = PgCollection._get_layers_affected_by_retagging(retagging_structure)
         for layer_name in tagger.output_layers:
             if layer_name in existing_layers:
+                if mode in ['overwrite', 'append']:
+                    # Check retagging status
+                    if layer_name in affected_by_retagging:
+                        status_msg = affected_by_retagging[layer_name]
+                        raise PgCollectionException(f"{status_msg.capitalize()}, "+\
+                                                    f"cannot append or overwrite {layer_name!r}. ")
                 if mode == 'overwrite':
                     logger.info("overwriting output layer: {!r}".format(layer_name))
                     # Postpone layer deletion until all layers have been checked
@@ -1910,7 +1823,7 @@ class PgCollection:
                     conn.commit()
             
         if no_errors:
-                logger.info('{!r} layers created'.format(tagger.output_layers))
+            logger.info('{!r} layers created'.format(tagger.output_layers))
 
     def create_layers_block(self, tagger, block, data_iterator=None, query_length_limit=5000000, mode=None):
         """Creates a block of multiple layers using the given multi-layer `tagger`.
@@ -2071,6 +1984,1042 @@ class PgCollection:
         if no_errors:
             logger.info('block {} of {!r} layers created'.format(block, tagger.output_layers))
 
+    # =================================================
+    #   Creating N-gram index for a layer              
+    # =================================================
+
+    def create_layer_ngram_index(self, layer_name: str, ngram_index: Dict[str, int], overwrite: bool=False, 
+                                       create_ngram_index: bool=False, progressbar: str=None, 
+                                       query_length_limit: int=5000000) -> None:
+        """
+        Creates layer ngram index for an existing detached or fragmented layer of this 
+        collection, and fills the index with ngram fingerprints of the layer's data. 
+        The ngram index speeds up search of element combinations. This is useful when 
+        one uses phrase grammars.
+        
+        Use this method to add ngram index to a layer that already contains data, e.g. 
+        after the layer has been created, retagged (retagging deletes the old ngram index), 
+        or after the layer has been created block-wise via collection.create_layer_block(...). 
+        
+        Ngram fingerprints are created in the following way: 
+        * for a detached layer, there will be one row per each Text object of the 
+          collection (sparse layers also get rows for Text objects with empty layers); 
+        * for a fragmented layer, there will be one row per each fragment of the layer; 
+        
+        Note: you should not add new data to the layer while the ngram index is being 
+        created, as the new data may not get indexed. If the creation of the index fails, 
+        the partially filled ngram index table is removed. 
+        
+        Args:
+            layer_name: str
+                A name of detached or fragmented layer for which ngram index is created. 
+                The layer must exist in the collection. 
+            ngram_index: Dict[str, int]
+                Specifies layer's attributes for which to create ngram index, along with 
+                the maximum lengths of the corresponding ngrams. 
+                For instance, {'attr_a': 2} creates unigrams and bigrams index column for 
+                'attr_a', and {'attr_b': 3} creates unigrams, bigrams and trigrams index 
+                column for 'attr_b'. 
+            overwrite: bool
+                Whether an existing layer ngram index table will be deleted before creating 
+                a new table. If not set and there is an existing layer ngram index for this 
+                layer, then an exception will be raised.
+                Default: False.
+            create_ngram_index: bool
+                Whether to create an array (gin) index over the ngram index columns after 
+                the ngram index table has been filled. 
+                Default: False.
+            progressbar: str
+                if 'notebook', display progressbar as a jupyter notebook widget
+                if 'unicode', use unicode (smooth blocks) to fill the progressbar
+                if 'ascii', use ASCII characters (1-9 #) to fill the progressbar
+                else disable progressbar (default). 
+                Note: only used with detached layers. 
+            query_length_limit: int
+                soft approximate query length limit in unicode characters, can be exceeded 
+                by the length of last buffer insert
+        """
+        # ===================================
+        #  validate layer ngram index args   
+        # ===================================
+        if not self.exists():
+            raise PgCollectionException('collection {!r} does not exist'.format(self.name))
+        self.storage.raise_if_view_based('create_layer_ngram_index')
+        if layer_name is None:
+            raise ValueError("(!) layer_name must be specified.")
+        if ngram_index is None:
+            raise ValueError("(!) ngram_index must be specified.")
+        elif not isinstance(ngram_index, dict) or (isinstance(ngram_index, dict) and \
+           not all(isinstance(k, str) and isinstance(v, int) for k,v in ngram_index.items())):
+            raise ValueError(f"(!) ngram_index must be Dict[str, int], not {type(ngram_index)}.")
+        if len(ngram_index.keys()) == 0:
+            raise ValueError(f"(!) ngram_index cannot be empty.")
+        for k in ngram_index.keys():
+            if k.lower() in ['id', 'text_id', 'parent_id', 'ngram_index=']:
+                raise ValueError(f"(!) ngram_index cannot contain key {k!r}, as it overlaps with "+
+                                 "a structural column of the table.")
+        # Attempt to load the structure
+        if layer_name not in self._structure:
+            self.refresh()
+        if layer_name not in self._structure:
+            # Note: at this point, the structure should already exist
+            # ( created by add_layer(...) function )
+            raise PgCollectionException(("Layer {!r} is missing from collection's structure. " + \
+                                         "Use collection.add_layer(...) to update the structure " + \
+                                         "before using this method.").format(layer_name))
+        if self.is_relation_layer(layer_name):
+            raise NotImplementedError(f'cannot add ngram index to the relation layer {layer_name!r}.')
+        layer_struct = self._structure[layer_name]
+        layer_type = layer_struct.get('layer_type')
+        if layer_type not in ['fragmented', 'detached']: 
+            raise NotImplementedError(f'cannot add ngram index to the {layer_type} layer {layer_name!r}.')
+        # Validate the structure
+        for attr in ngram_index.keys():
+            if attr not in layer_struct['attributes']:
+                raise PgCollectionException(f"Cannot add ngram index: layer {layer_name!r} does not have "+\
+                                            f"attribute {attr!r}. "+\
+                                            f"Existing attributes: {layer_struct['attributes']!r}.")
+        retagging_structure = self._structure.load_retagging_structure()
+        if layer_name in retagging_structure:
+            raise PgCollectionException(f"Layer {layer_name!r} is currently being retagged, cannot "+\
+                                         "create ngram index. Finish or abort retagging first, then "+\
+                                         "create ngram index.")
+        # ====================================
+        #  handle existing layer ngram index  
+        # ====================================
+        if self.has_ngram_index(layer_name):
+            if not overwrite:
+                raise PgCollectionException(f"Layer {layer_name!r} already has layer ngram index. " +\
+                                            "If you want to delete the old ngram index and " +\
+                                            "start a new one, then set overwrite=True. ")
+            else:
+                drop_layer_ngrams_table(self.storage, self.name, layer_name)
+                logger.info('overwrite mode: deleted existing layer ngrams table.')
+        # ====================================
+        #  create layer ngram index table     
+        # ====================================
+        ngram_index_keys = tuple(ngram_index.keys())
+        ngram_table_id = layer_ngrams_table_identifier(self.storage, self.name, layer_name)
+        conn = self.storage.conn
+        conn.commit()
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            try:
+                # create layer ngrams index table
+                q = ('CREATE TABLE {layer_ngrams_identifier} ('
+                     'id SERIAL PRIMARY KEY, '
+                     '%(parent_col)s'
+                     'text_id int NOT NULL '
+                     '%(ngram_cols)s);')
+                ngram_cols = ", %s" % ",".join(["%s text[]" % Identifier(column).as_string(self.storage.conn)
+                                                              for column in ngram_index_keys])
+                if (layer_type == 'fragmented'):
+                    parent_col = "parent_id int NOT NULL,"
+                else:
+                    parent_col = ""
+                q %= {"parent_col": parent_col, "ngram_cols": ngram_cols}
+
+                q = SQL(q).format(layer_ngrams_identifier=ngram_table_id)
+                cur.execute(q)
+                logger.debug(cur.query.decode())
+
+                # Create ngram_index json key
+                json_key_str = f'ngram_index='+\
+                    PgCollection._convert_ngram_index_to_json_string(ngram_index, 
+                                                     ordered_attribs=ngram_index_keys)
+
+                # Add comment to the layer table
+                q = SQL("COMMENT ON TABLE {} IS {};").format(
+                        ngram_table_id,
+                        Literal('created by {} on {} | {}'.format(self.storage.user, 
+                                                                  time.asctime(), 
+                                                                  json_key_str)))
+                cur.execute(q)
+                logger.debug(cur.query.decode())
+                
+                # create text_id index
+                layer_table = layer_ngrams_table_name(self.name, layer_name)
+                cur.execute(SQL(
+                    "CREATE INDEX {index} ON {layer_table} (text_id);").format(
+                    index=Identifier( get_index_name_hash('%s__text_id' % layer_table) ),
+                    layer_table=ngram_table_id))
+                logger.debug(cur.query.decode())
+
+            except Exception as table_creation_error:
+                conn.rollback()
+                raise PgCollectionException("can't add ngram index table to layer {!r}".format(layer_name)) from table_creation_error
+            finally:
+                if conn.status == STATUS_BEGIN:
+                    # no exception, transaction in progress
+                    conn.commit()
+        # ====================================
+        #  fill layer ngram index table       
+        # ====================================
+        conn = self.storage.conn
+        conn.commit()
+        conn.autocommit = False
+        text_id = None
+        rows_count = 0
+        try:
+            if layer_type == 'detached':
+                # Iterate over Text objects with the layer (in the same way as in create_layer). 
+                # Note: for a sparse layer, Text objects without layer rows are also yielded 
+                # (with empty layers), and they will get rows with empty ngram fingerprints.
+                ngram_columns = ('id', 'text_id') + ngram_index_keys
+                data_iterator = self.select(layers=[layer_name], progressbar=progressbar)
+                with BufferedTableInsert(conn, ngram_table_id, columns=ngram_columns, 
+                                         query_length_limit=query_length_limit) as ngram_inserter:
+                    for text_id, text in data_iterator:
+                        layer = text[layer_name]
+                        ngram_values = [text_id, text_id]
+                        ngram_values.extend([create_ngram_fingerprint_index(layer=layer,
+                                                                            attribute=attr,
+                                                                            n=ngram_index[attr])
+                                                               for attr in ngram_index_keys])
+                        ngram_inserter.insert( ngram_values )
+                        rows_count += 1
+            else:
+                # Iterate over fragments (in the same way as fragments are loaded in 
+                # PgSubCollectionFragments): fragment layers are created without Text objects
+                ngram_columns = ('id', 'parent_id', 'text_id') + ngram_index_keys
+                fragment_table_id = layer_table_identifier(self.storage, self.name, layer_name, 
+                                                           layer_type='fragmented')
+                with conn.cursor('create_ngram_index_read', withhold=True) as read_cursor:
+                    read_cursor.itersize = 1000
+                    read_cursor.execute(SQL('SELECT id, parent_id, text_id, data FROM {} ORDER BY id').format(
+                                        fragment_table_id))
+                    with BufferedTableInsert(conn, ngram_table_id, columns=ngram_columns, 
+                                             query_length_limit=query_length_limit) as ngram_inserter:
+                        for fragment_id, parent_id, text_id, fragment_dict in read_cursor:
+                            layer = dict_to_layer(fragment_dict)
+                            ngram_values = [fragment_id, parent_id, text_id]
+                            ngram_values.extend([create_ngram_fingerprint_index(layer=layer,
+                                                                                attribute=attr,
+                                                                                n=ngram_index[attr])
+                                                                   for attr in ngram_index_keys])
+                            ngram_inserter.insert( ngram_values )
+                            rows_count += 1
+        except Exception as ngram_index_error:
+            if text_id is not None:
+                ngram_index_error_msg = ('Creating ngram index failed at document with id {} '+\
+                                         'due to an error: {}.').format(text_id, ngram_index_error)
+            else:
+                ngram_index_error_msg = ('Creating ngram index failed due to an error: {}.'+\
+                                         '').format(ngram_index_error)
+            logger.error(ngram_index_error_msg)
+            conn.rollback()
+            # Remove the partially filled ngram index table
+            drop_layer_ngrams_table(self.storage, self.name, layer_name)
+            raise
+        finally:
+            if conn.status == STATUS_BEGIN:
+                # no exception, transaction in progress
+                conn.commit()
+        logger.info('{!r} ngram index table created and filled with {} rows.'.format(layer_name, rows_count))
+        # create ngram array index
+        if create_ngram_index:
+            self.create_layer_index(layer_name, index_type='ngram_index', ngram_index=ngram_index)
+
+    @staticmethod
+    def _convert_ngram_index_to_json_string(ngram_index: Dict[str, int], ordered_attribs=None):
+        """Converts ngram_index to (unicode) json string that can be saved into database."""
+        assert ordered_attribs is None or set(ordered_attribs) == set(ngram_index.keys())
+        ordered = {k: ngram_index[k] for k in ordered_attribs} if ordered_attribs is not None else ngram_index
+        return json.dumps(ordered, ensure_ascii=False)
+
+    @staticmethod
+    def _restore_ngram_index_from_json_string(string_containing_index: str, infix='ngram_index='):
+        '''Attempts to parse json format ngram_index from the given `string_containing_index`. 
+           Note that the `string_containing_index` itself may not be fully json, but it should 
+           contain a json format ngram index that is following the substring `infix` (if the 
+           substring `infix` is missing, then ngram index won't be parsed). 
+           Returns parsed ngram index as a dict or, None if the ngram index could not be found 
+           (or parsed) from the `string_containing_index`. 
+        '''
+        assert isinstance( infix, str )
+        PAIR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"\s*:\s*(\d+)')
+        start_index = string_containing_index.find( infix )
+        if start_index > -1:
+            index_substring = string_containing_index[start_index:]
+            return { json.loads(f'"{key}"'): int(value)   # decode escapes in the key
+                     for key, value in PAIR_RE.findall(index_substring) }
+        else:
+            return None
+
+    def get_layer_ngram_index_dict(self, layer_name: str, omit_commit: bool=False) -> Optional[Dict[str, int]]:
+        '''Returns dictionary describing ngram index of the given layer. 
+           Ngram index dict specifies layer's attributes which have been indexed in the layer ngram 
+           table, along with the maximum lengths of the corresponding ngrams. 
+           Note that ngram_index information is saved as a comment of the layer ngram index table since 
+           estnltk's version 1.7.6, and this information was not recorded in earlier versions. 
+           Raises an exception if the layer or its ngram index does not exist, and returns None, if 
+           the layer ngram index information could not be read from the comment of the layer ngram 
+           index table.
+        '''
+        from estnltk.storage.postgres.pg_operations import get_table_comment
+        if not self.has_ngram_index(layer_name):
+            raise PgCollectionException(f"Layer {layer_name!r} does not have layer ngram index.")
+        ngram_table = layer_ngrams_table_name(self.name, layer_name)
+        table_comment = get_table_comment(self.storage, ngram_table, omit_commit=omit_commit)
+        if table_comment is None:
+            # No comment on this layer ngram table
+            return None
+        return PgCollection._restore_ngram_index_from_json_string(table_comment, infix='ngram_index=')
+
+    # =================================================
+    #   Layer retagging (changing existing layers)
+    # =================================================
+    #
+    #  Retagging workflow:
+    #   1) start_retagging(...) validates conditions, registers the retagging
+    #      in the retagged structure table ({collection}__retagged), and creates
+    #      an empty retagged layer table ({collection}__{layer}__retag);
+    #   2) retag_layer_block(...) (one or more parallel workers) applies the
+    #      retagger on the old layer and writes results into the retagged
+    #      layer table. Every processed Text gets a row in the retagged layer
+    #      table (for sparse layers, empty layers are written as data = NULL);
+    #   3) finish_retagging(...) checks that all Texts have been processed,
+    #      swaps the retagged layer table with the old layer table, drops the
+    #      old table, updates the structure and (if required) creates indexes.
+    #      retag_layer_block(...) calls it automatically once it detects that
+    #      all blocks have been completed;
+    #  retag_layer(...) performs all of the steps using a single worker.
+    #  abort_retagging(...) discards a retagging in progress.
+    #
+
+    def _check_retagging_preconditions(self, retagger, method_name: str) -> str:
+        """Checks the general preconditions of retagging. Returns name of the retagged layer."""
+        if not self.exists():
+            raise PgCollectionException("collection {!r} does not exist, can't retag".format(self.name))
+        self.storage.raise_if_view_based(method_name)
+        if self._temporary or self.storage.temporary:
+            raise NotImplementedError("(!) Retagging is not supported for temporary collections / storages.")
+        if self.version < '4.0':
+            raise PgCollectionException( ("Retagging layers is not supported in collection version {!r}. "+\
+                                          "Version 4.0+ is required.").format(self.version) )
+        if not isinstance(retagger, Retagger):
+            raise TypeError("(!) Expected an instance of Retagger, not {!r}.".format(type(retagger)))
+        layer_name = retagger.output_layer
+        if layer_name not in retagger.input_layers:
+            # Retagger.change_layer(...) only passes input_layers to _change_layer(...)
+            raise ValueError( ("(!) Retagger's output_layer {!r} must also be listed among its "+\
+                               "input_layers {!r}.").format(layer_name, retagger.input_layers) )
+        return layer_name
+
+    def _validate_retaggable_layer(self, retagger, retagging_structure: dict, retagged_table_exists: bool):
+        """Validates that retagger's output layer can be retagged.
+           Uses the current (already loaded) structure, does not commit.
+        """
+        layer_name = retagger.output_layer
+        if layer_name not in self._structure:
+            raise PgCollectionException("collection {!r} does not have layer {!r}, can't retag".format(self.name, layer_name))
+        layer_type = self._structure[layer_name]['layer_type']
+        if layer_type != 'detached':
+            raise PgCollectionException( ("Cannot retag {} layer {!r}: only detached layers "+\
+                                          "can be retagged.").format(layer_type, layer_name) )
+        for input_layer in retagger.input_layers:
+            if input_layer not in self._structure:
+                raise PgCollectionException( ("Retagger's input layer {!r} is missing from this collection, "+\
+                                              "cannot apply the retagger.").format(input_layer) )
+            if input_layer != layer_name and input_layer in retagging_structure:
+                raise PgCollectionException( ("Retagger's input layer {!r} is currently being retagged. "+\
+                                              "Finish retagging of {!r} before retagging {!r}.").format(input_layer,
+                                                                                                        input_layer,
+                                                                                                        layer_name) )
+        dependents = [other for other, struct in self._structure.structure.items() if \
+                      other != layer_name and layer_name in (struct['parent'], struct['enveloping'])]
+        if dependents:
+            raise PgCollectionException( ("Cannot retag layer {!r}: there are dependent layers {!r}. "+\
+                                          "Retagging of layers with dependent layers is not supported.").format(layer_name,
+                                                                                                               dependents) )
+        if layer_name in retagging_structure:
+            raise PgCollectionException( ("Layer {!r} is already being retagged. Use retag_layer_block(...) "+\
+                                          "or retag_layer(..., mode='append') to continue the retagging, "+\
+                                          "or abort_retagging(...) to discard it.").format(layer_name) )
+        if retagged_table_exists:
+            raise PgCollectionException( ("Retagged layer table of {!r} already exists although the layer is not "+\
+                                          "registered as being retagged. Use abort_retagging(...) to remove "+\
+                                          "the table.").format(layer_name) )
+
+    def _layer_template_from_structure(self, layer_name: str):
+        """Builds an empty layer template based on the information in the structure table."""
+        struct = self._structure[layer_name]
+        if struct.get('layer_template_dict') is not None:
+            # sparse layers have the full template stored
+            return dict_to_layer(struct['layer_template_dict'])
+        if struct.get('relation_layer', False):
+            kwargs = {}
+            if struct['serialisation_module'] is not None:
+                kwargs['serialisation_module'] = struct['serialisation_module']
+            return RelationLayer(name=layer_name,
+                                 span_names=struct['span_names'],
+                                 attributes=struct['attributes'],
+                                 enveloping=struct['enveloping'],
+                                 ambiguous=struct['ambiguous'],
+                                 **kwargs)
+        return Layer(name=layer_name,
+                     attributes=struct['attributes'],
+                     parent=struct['parent'],
+                     enveloping=struct['enveloping'],
+                     ambiguous=struct['ambiguous'],
+                     serialisation_module=struct['serialisation_module'])
+
+    def _make_retagged_layer_template(self, retagger):
+        """Derives a template of the retagged layer: builds templates of all retagger's input
+           layers (and their ancestors) based on the structure table, creates a mock-up Text
+           with these layer templates, and passes it through the retagger.
+           This is an approximation: it works for retaggers that set up the layer structure
+           (e.g. add / remove attributes) regardless of the content of the layer.
+        """
+        from estnltk.text import Text
+        mock_text = Text('')
+        for layer in self.dependent_layers(retagger.input_layers):
+            mock_text.add_layer( self._layer_template_from_structure(layer) )
+        try:
+            retagger.change_layer(mock_text, {layer: mock_text[layer] for layer in retagger.input_layers})
+        except Exception as template_error:
+            raise PgCollectionException( ("Unable to derive the template of the retagged layer {!r}: retagger {!r} "+\
+                                          "failed on a mock-up Text with empty layers. Please provide the template "+\
+                                          "via the layer_template argument.").format(retagger.output_layer,
+                                                                                     retagger.__class__.__name__) ) from template_error
+        return mock_text[retagger.output_layer]
+
+    def _validate_retagged_layer_template(self, retagger, layer_template, retagging_structure):
+        """Validates the template of the retagged layer against the retagger and the old structure.
+           Note: retagging can change ambiguous, parent and enveloping attributes of the layer to 
+           different values than in the old structure. 
+        """
+        layer_name = retagger.output_layer
+        if not isinstance(layer_template, (Layer, RelationLayer)):
+            raise TypeError('(!) layer_template must be an instance of Layer or RelationLayer, '+\
+                            'not {!r}'.format(type(layer_template)))
+        if layer_template.name != layer_name:
+            raise ValueError( "(!) layer_template's name {!r} differs from retagger's output_layer {!r}.".format(
+                              layer_template.name, layer_name) )
+        if tuple(layer_template.attributes) != tuple(retagger.output_attributes):
+            raise ValueError( ("(!) Attributes of the retagged layer template {!r} differ from retagger's "+\
+                               "output_attributes {!r}. If the derived template is incorrect, please provide "+\
+                               "the correct template via the layer_template argument.").format(
+                               tuple(layer_template.attributes), tuple(retagger.output_attributes)) )
+        old_struct = self._structure[layer_name]
+        is_relation_layer = isinstance(layer_template, RelationLayer)
+        if is_relation_layer != old_struct.get('relation_layer', False):
+            raise ValueError( "(!) Retagging cannot change the type of the layer {!r} (span layer vs relation layer).".format(layer_name) )
+        if is_relation_layer and tuple(layer_template.span_names) != tuple(old_struct['span_names']):
+            raise ValueError( ("(!) Retagging cannot change span_names of the relation layer {!r}: "+\
+                               "{!r} vs {!r}.").format(layer_name, tuple(layer_template.span_names),
+                                                       tuple(old_struct['span_names'])) )
+        affected_by_retagging = PgCollection._get_layers_affected_by_retagging(retagging_structure)
+        if layer_name in affected_by_retagging:
+            # We cannot retag a layer that is already being retagged or is parent or enveloped layer 
+            # of a retagged layer
+            status_msg = affected_by_retagging[layer_name]
+            raise PgCollectionException(f"{status_msg.capitalize()}, it cannot be retagged.")
+
+    @staticmethod
+    def _retagged_structure_tuple(layer_name: str, struct: dict):
+        """Structure tuple used to check that layers created by retagger match the retagged structure."""
+        return (layer_name, tuple(struct['attributes']), struct['ambiguous'], struct['parent'],
+                struct['enveloping'],
+                tuple(struct['span_names']) if struct['span_names'] is not None else None)
+
+    @staticmethod
+    def _layer_structure_tuple(layer):
+        return (layer.name, tuple(layer.attributes), layer.ambiguous,
+                layer.parent if isinstance(layer, Layer) else None,
+                layer.enveloping,
+                tuple(layer.span_names) if isinstance(layer, RelationLayer) else None)
+
+    @staticmethod
+    def _get_layers_affected_by_retagging(retagging_structure):
+        """Takes out all layers that are affected by retagging or that are affecting 
+           retagging indirectly (retagged layers and their parent and enveloping 
+           layers) from the retagging_structure. 
+           Returns a dict mapping from affected/affecting layer name to the status 
+           message explaining layer's role in the current retagging structure, e.g. 
+           f'layer {a!r} is currently being retagged' or 
+           f'layer {a!r} is a parent of layer {b!r} currently being retagged'."""
+        affected_layers = {}
+        for retagged_layer in retagging_structure.keys():
+            affected_layers[retagged_layer] = \
+                f'layer {retagged_layer!r} is currently being retagged'
+            retagged_parent = retagging_structure[retagged_layer]['parent']
+            if isinstance(retagged_parent, str):
+                affected_layers[retagged_parent] = \
+                    f'layer {retagged_parent!r} is a parent of '+\
+                    f'layer {retagged_layer!r} currently being retagged'
+            retagged_enveloping = retagging_structure[retagged_layer]['enveloping']
+            if isinstance(retagged_enveloping, str):
+                affected_layers[retagged_enveloping] = \
+                    f'layer {retagged_enveloping!r} is enveloped by '+\
+                    f'layer {retagged_layer!r} currently being retagged'
+        return affected_layers
+
+    def _validate_retagger_against_retagging(self, retagger, retagging_struct: dict):
+        """Validates that the retagger is consistent with a registered retagging job."""
+        layer_name = retagger.output_layer
+        retagger_name = retagger.__class__.__name__
+        if retagging_struct['retagger'] != retagger_name:
+            raise PgCollectionException( ("Layer {!r} is being retagged by {!r}, not by {!r}.").format(
+                                          layer_name, retagging_struct['retagger'], retagger_name) )
+        if tuple(retagger.output_attributes) != tuple(retagging_struct['attributes']):
+            raise PgCollectionException( ("Retagger's output_attributes {!r} differ from the attributes of the "+\
+                                          "retagged layer {!r}: {!r}.").format(tuple(retagger.output_attributes),
+                                                                               layer_name,
+                                                                               tuple(retagging_struct['attributes'])) )
+
+    def _retag_texts(self, retagger, data_iterator, retagging_struct: dict, query_length_limit: int):
+        """Applies retagger on texts from data_iterator and inserts results into the retagged layer table."""
+        layer_name = retagger.output_layer
+        expected_structure = self._retagged_structure_tuple(layer_name, retagging_struct)
+        conn = self.storage.conn
+        conn.commit()
+        conn.autocommit = False
+        collection_text_id = None
+        try:
+            with CollectionDetachedLayerInserter( self, layer_name,
+                                                  query_length_limit=query_length_limit,
+                                                  sparse=retagging_struct['sparse'],
+                                                  retagged=True ) as buffered_inserter:
+                for collection_text_id, text in data_iterator:
+                    retagger.retag(text)
+                    retagged_layer = text[layer_name]
+                    # Check that the retagged layer matches the registered structure
+                    layer_structure = self._layer_structure_tuple(retagged_layer)
+                    if layer_structure != expected_structure:
+                        raise ValueError( ('(!) Mismatching layer structures: '+
+                                           'retagged structure in database: {!r} and '+
+                                           'structure created by retagger: {!r}').format(expected_structure,
+                                                                                         layer_structure) )
+                    buffered_inserter.insert(retagged_layer, collection_text_id, key=collection_text_id)
+        except Exception as retagging_error:
+            if collection_text_id is not None:
+                retagging_error_msg = ('Retagging failed at document with id {} '+\
+                                       'due to an error: {}.').format(collection_text_id, retagging_error)
+            else:
+                retagging_error_msg = 'Retagging failed due to an error: {}.'.format(retagging_error)
+            logger.error(retagging_error_msg)
+            conn.rollback()
+            raise
+        finally:
+            if conn.status == STATUS_BEGIN:
+                # no exception, transaction in progress
+                conn.commit()
+
+    def start_retagging(self, retagger, sparse=None, layer_template=None, n_blocks=None, create_index=None):
+        """Starts retagging of an existing detached layer with the given retagger.
+
+        Validates all necessary conditions, registers the retagging in the retagged
+        structure table, and creates an empty retagged layer table which will be
+        filled with retagged layers. The old layer remains intact (and usable as
+        an input) until the retagging has been finished.
+        This method should be called only once, even if the retagging is spread
+        among multiple processes/threads (like add_layer(...) is used before
+        create_layer_block(...)). Afterwards, use retag_layer_block(...) to retag
+        the layer.
+
+        Conditions:
+        * the layer must be a detached layer, it cannot have dependent layers
+          (layers that have it as a parent or enveloping layer), and it cannot be
+          already being retagged;
+        * all retagger's input layers must exist in the collection, and none of
+          them (except the retagged layer itself) can be currently retagged;
+        * the retagged layer must be among the retagger's input layers;
+
+        Note: if the layer has an ngram index, the index will be deleted once the
+        retagging is finished. An ngram index for the retagged layer must be added
+        after the retagging has been completed, e.g. via create_layer_ngram_index(...).
+
+        :param retagger: Retagger
+            Retagger which changes the layer retagger.output_layer.
+        :param sparse: bool
+            Whether the retagged layer will be a sparse layer.
+            If None (default), the sparsity of the old layer will be preserved.
+        :param layer_template: Union[Layer, RelationLayer]
+            Template of the retagged layer. If not provided, the template is
+            derived by applying the retagger on a mock-up Text that contains
+            templates of retagger's input layers built from the structure table.
+            Attributes of the template must match retagger.output_attributes.
+        :param n_blocks: int
+            Number of blocks into which the retagging is divided (the module
+            of blocks given to retag_layer_block(...)). If provided, block
+            modules are validated against it and completion of blocks is
+            tracked. If None (default), blocks with any module are allowed.
+        :param create_index: bool
+            Whether to create an index on the json column of the retagged layer
+            after finishing. If None (default), the index will be created if the
+            old layer has the index.
+        """
+        layer_name = self._check_retagging_preconditions(retagger, 'start_retagging')
+        if sparse is not None and not isinstance(sparse, bool):
+            raise TypeError('(!) Argument sparse should be None or a boolean.')
+        if create_index is not None and not isinstance(create_index, bool):
+            raise TypeError('(!) Argument create_index should be None or a boolean.')
+        if n_blocks is not None and not (isinstance(n_blocks, int) and n_blocks > 0):
+            raise ValueError('(!) Argument n_blocks should be None or a positive integer, not {!r}.'.format(n_blocks))
+        if self._is_empty:
+            raise PgCollectionException("can't retag layer {!r}, the collection is empty".format(layer_name))
+        # Preliminary validation (before acquiring the lock)
+        self.refresh()
+        retagging_structure = self._structure.load_retagging_structure()
+        retagged_table_exists = retagged_layer_table_exists(self.storage, self.name, layer_name)
+        self._validate_retaggable_layer(retagger, retagging_structure, retagged_table_exists)
+        old_struct = self._structure[layer_name]
+        if sparse is None:
+            sparse = old_struct.get('sparse', False)
+        # Create / validate the template
+        if layer_template is None:
+            layer_template = self._make_retagged_layer_template(retagger)
+        self._validate_retagged_layer_template(retagger, layer_template, retagging_structure)
+        layer_table = layer_table_name(self.name, layer_name)
+        retagged_table = retagged_layer_table_name(self.name, layer_name)
+        if create_index is None:
+            index_name_base = '%s_relations' if old_struct.get('relation_layer', False) else '%s_spans'
+            create_index = index_exists(self.storage, get_index_name_hash(index_name_base % layer_table))
+        if self.has_ngram_index(layer_name):
+            logger.warning( ('Layer {!r} has an ngram index which will be deleted after the retagging '+\
+                             'has been finished. If needed, add the ngram index after the retagging '+\
+                             'has been completed via create_layer_ngram_index(...).').format(layer_name) )
+        conn = self.storage.conn
+        conn.commit()
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            try:
+                # EXCLUSIVE locking -- this mode allows only reads from the table
+                # can proceed in parallel with a transaction holding this lock mode.
+                cur.execute(SQL('LOCK TABLE ONLY {} IN EXCLUSIVE MODE').format(
+                    structure_table_identifier(self.storage, self.name)))
+                # Refresh the structure & validate conditions again
+                # (in case collection has been modified by another process)
+                self.refresh(omit_commit=True, omit_rollback=True)
+                retagging_structure = \
+                    self._structure.load_retagging_structure(omit_commit=True, omit_rollback=True)
+                retagged_table_exists = retagged_layer_table_exists(self.storage, self.name, layer_name,
+                                                                    omit_commit=True, omit_rollback=True)
+                self._validate_retaggable_layer(retagger, retagging_structure, retagged_table_exists)
+                old_struct = self._structure[layer_name]
+                # Get meta columns of the old layer table (along with their types)
+                meta_columns = list(old_struct['meta'] or [])
+                meta_columns_with_types = []
+                if meta_columns:
+                    cur.execute(SQL("SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
+                                    "WHERE a.attrelid = {}::regclass AND a.attnum > 0 AND NOT a.attisdropped "
+                                    "AND a.attname = ANY({}) ORDER BY a.attnum;").format(
+                                    Literal(layer_table_identifier(self.storage, self.name, layer_name).as_string(conn)),
+                                    Literal(meta_columns)))
+                    meta_columns_with_types = cur.fetchall()
+                    assert len(meta_columns_with_types) == len(meta_columns), \
+                        '(!) Unable to find all meta columns {!r} from the layer table.'.format(meta_columns)
+                # A) register retagging in the retagged structure table
+                self._structure.register_retagging(layer_template,
+                                                   layer_type='detached',
+                                                   retagger_name=retagger.__class__.__name__,
+                                                   n_blocks=n_blocks,
+                                                   meta=meta_columns,
+                                                   is_sparse=sparse,
+                                                   create_index=create_index,
+                                                   omit_commit=True)
+                # B) create retagged layer table
+                retagged_table_id = retagged_layer_table_identifier(self.storage, self.name, layer_name)
+                columns = [SQL('id SERIAL PRIMARY KEY'), SQL('text_id int NOT NULL'), SQL('data jsonb')]
+                for col_name, col_type in meta_columns_with_types:
+                    columns.append( SQL('{} {}').format(Identifier(col_name), SQL(col_type)) )
+                cur.execute(SQL('CREATE TABLE {} ({});').format(retagged_table_id, SQL(', ').join(columns)))
+                logger.debug(cur.query.decode())
+                cur.execute(SQL("COMMENT ON TABLE {} IS {};").format(retagged_table_id,
+                    Literal('retagging of layer {!r} by {} started by {} on {}'.format(layer_name,
+                                                                                    retagger.__class__.__name__,
+                                                                                    self.storage.user,
+                                                                                    time.asctime()))))
+                # create text_id index (will be renamed when the table is swapped)
+                cur.execute(SQL("CREATE INDEX {index} ON {table} (text_id);").format(
+                    index=Identifier( get_index_name_hash('%s__text_id' % retagged_table) ),
+                    table=retagged_table_id))
+                logger.debug(cur.query.decode())
+            except Exception as retagging_start_error:
+                conn.rollback()
+                raise PgCollectionException("can't start retagging layer {!r}".format(layer_name)) from retagging_start_error
+            finally:
+                if conn.status == STATUS_BEGIN:
+                    # no exception, transaction in progress
+                    conn.commit()
+        logger.info(f'retagging of layer {layer_name!r} started (retagger: {retagger.__class__.__name__})')
+
+    def retag_layer_block(self, retagger, block, mode=None, query_length_limit=5000000, auto_finish=True):
+        """Retags a block of the layer.
+
+        Note: before retagging blocks, the retagging must be started via
+        start_retagging(...). This method can be used for parallelizing the
+        retagging: each worker retags its own block.
+        After the block has been retagged, it will be marked as completed in the
+        retagged structure table. If all blocks have been completed and all texts
+        of the collection have been retagged, finish_retagging(...) is called
+        automatically (unless auto_finish=False).
+
+        :param retagger: Retagger
+            Retagger which changes the layer retagger.output_layer. Must have
+            the same name and output_attributes as the retagger used in
+            start_retagging(...), and it must produce layers of the same structure.
+        :param block: Tuple[int, int]
+            pair of integers `(module, remainder)`. Only texts with `id % module = remainder`
+            are retagged. If n_blocks was given at start_retagging(...), then module must
+            be equal to n_blocks.
+        :param mode: str
+            * None / 'new' - retags all texts inside the block (block must not be
+                             retagged yet);
+            * 'append'     - retags only those texts of the block which have not been
+                             retagged yet (continues an interrupted block);
+        :param query_length_limit: int
+            soft approximate query length limit in unicode characters, can be exceeded
+            by the length of last buffer insert
+        :param auto_finish: bool
+            if True (default), finishes the retagging automatically if this was the
+            last block and all texts have been retagged.
+        """
+        mode = 'new' if mode is None else mode
+        if mode not in {'new', 'append'}:
+            raise ValueError(f'(!) Unexpected mode={mode!r}. Please use values "new" or "append".')
+        layer_name = self._check_retagging_preconditions(retagger, 'retag_layer_block')
+        if not (isinstance(block, (tuple, list)) and len(block) == 2 and \
+                all(isinstance(b, int) for b in block) and 0 <= block[1] < block[0]):
+            raise ValueError('(!) block must be a pair of integers (module, remainder), '+\
+                             'where 0 <= remainder < module, not {!r}.'.format(block))
+        block = tuple(block)
+        self.refresh()
+        retagging_structure = self._structure.load_retagging_structure()
+        if layer_name not in retagging_structure:
+            raise PgCollectionException( ("Layer {!r} is not being retagged. Use start_retagging(...) "+\
+                                          "before retagging blocks.").format(layer_name) )
+        if not retagged_layer_table_exists(self.storage, self.name, layer_name):
+            raise PgCollectionException( ("Retagged layer table of {!r} is missing. Use abort_retagging(...) "+\
+                                          "and start the retagging again.").format(layer_name) )
+        retagging_struct = retagging_structure[layer_name]
+        self._validate_retagger_against_retagging(retagger, retagging_struct)
+        n_blocks = retagging_struct['n_blocks']
+        if n_blocks is not None and block[0] != n_blocks:
+            raise ValueError( ("(!) Block {!r} does not match the retagging of layer {!r}, which "+\
+                               "uses n_blocks={}.").format(block, layer_name, n_blocks) )
+        for input_layer in retagger.input_layers:
+            if input_layer not in self._structure:
+                raise PgCollectionException( ("Retagger's input layer {!r} is missing from this collection, "+\
+                                              "cannot apply the retagger.").format(input_layer) )
+        block_completed = block[1] in retagging_struct['completed_blocks']
+        if block_completed and n_blocks is not None and mode == 'new':
+            raise PgCollectionException( ("Block {!r} of layer {!r} has already been retagged.").format(block, layer_name) )
+        if mode == 'new':
+            # Check that the block has not been (partially) retagged yet
+            with self.storage.conn.cursor() as cur:
+                cur.execute(SQL('SELECT EXISTS (SELECT 1 FROM {} WHERE text_id % {} = {})').format(
+                            retagged_layer_table_identifier(self.storage, self.name, layer_name),
+                            Literal(block[0]), Literal(block[1])))
+                block_started = cur.fetchone()[0]
+            self.storage.conn.commit()
+            if block_started:
+                raise PgCollectionException( ("Block {!r} of layer {!r} has already been (partially) retagged. "+\
+                                              "Use mode='append' to continue retagging of the block.").format(block, layer_name) )
+        if not (block_completed and n_blocks is not None):
+            query = pg.BlockQuery(*block)
+            if mode == 'append':
+                query &= MissingRetaggedLayerQuery(retagged_layer=layer_name)
+            data_iterator = self.select(query=query, layers=retagger.input_layers)
+            logger.info('retagging block {} of the {!r} layer'.format(block, layer_name))
+            self._retag_texts(retagger, data_iterator, retagging_struct, query_length_limit)
+            logger.info('block {} of the {!r} layer retagged'.format(block, layer_name))
+        # Mark the block as completed
+        completed_blocks = retagging_struct['completed_blocks']
+        if not block_completed:
+            try:
+                n_blocks, completed_blocks = \
+                    self._structure.update_retagging(layer_name, retagger.__class__.__name__, block[1])
+            except ValueError:
+                # The block was marked as completed by another worker in the meanwhile
+                completed_blocks = self._structure.load_retagging_structure()[layer_name]['completed_blocks']
+        # Finish automatically if all blocks are completed
+        if auto_finish:
+            if n_blocks is None or set(range(n_blocks)).issubset(set(completed_blocks)):
+                self._finish_retagging(layer_name, finish_only_if_complete=True)
+
+    def retag_layer(self, retagger, sparse=None, layer_template=None, mode=None, progressbar=None,
+                          query_length_limit=5000000):
+        """Retags an existing detached layer of this collection with the given retagger
+        (using a single worker). Starts the retagging, retags all texts and finishes
+        the retagging (swaps the retagged layer table with the old layer table).
+
+        See start_retagging(...) for conditions and details of the arguments
+        sparse and layer_template.
+
+        :param retagger: Retagger
+            Retagger which changes the layer retagger.output_layer.
+        :param sparse: bool
+            Whether the retagged layer will be a sparse layer. If None (default), the
+            sparsity of the old layer will be preserved.
+        :param layer_template: Union[Layer, RelationLayer]
+            Template of the retagged layer. If not provided, the template will be
+            derived automatically (see start_retagging(...) for details).
+        :param mode: str
+            Specifies how to handle an existing (unfinished) retagging of the layer:
+            * None / 'new' - starts a new retagging. If the layer is already being
+                             retagged, raises an exception.
+            * 'append'     - continues an unfinished retagging: retags only texts that
+                             have not been retagged yet, and finishes the retagging.
+                             Raises an exception if the layer is not being retagged.
+            * 'overwrite'  - discards an unfinished retagging (if any) and starts a new
+                             retagging;
+        :param progressbar: str
+            if 'notebook', display progressbar as a jupyter notebook widget
+            if 'unicode', use unicode (smooth blocks) to fill the progressbar
+            if 'ascii', use ASCII characters (1-9 #) to fill the progressbar
+            else disable progressbar (default)
+        :param query_length_limit: int
+            soft approximate query length limit in unicode characters, can be exceeded
+            by the length of last buffer insert
+        """
+        mode = 'new' if mode is None else mode
+        if mode not in {'new', 'append', 'overwrite'}:
+            raise ValueError(f'(!) Unexpected mode={mode!r}. Please use values "new", "append" or "overwrite".')
+        layer_name = self._check_retagging_preconditions(retagger, 'retag_layer')
+        retagging_structure = self._structure.load_retagging_structure()
+        in_progress = layer_name in retagging_structure or \
+                      retagged_layer_table_exists(self.storage, self.name, layer_name)
+        if in_progress:
+            if mode == 'new':
+                raise PgCollectionException( ("Layer {!r} is already being retagged. Use mode='append' to "+\
+                                              "continue the retagging, or mode='overwrite' to discard it "+\
+                                              "and start a new one.").format(layer_name) )
+            elif mode == 'overwrite':
+                logger.info('discarding unfinished retagging of layer {!r}'.format(layer_name))
+                self.abort_retagging(layer_name)
+                in_progress = False
+        query = None
+        if not in_progress:
+            if mode == 'append':
+                raise PgCollectionException( ("Cannot continue retagging of layer {!r}: the layer is not "+\
+                                              "being retagged.").format(layer_name) )
+            # mode == 'new': start the retagging
+            self.start_retagging(retagger, sparse=sparse, layer_template=layer_template, n_blocks=1)
+        else:
+            # mode == 'append': continue the retagging
+            if layer_name not in retagging_structure:
+                raise PgCollectionException( ("Retagged layer table of {!r} exists, but the layer is not "+\
+                                              "registered as being retagged. Use mode='overwrite' to start "+\
+                                              "a new retagging.").format(layer_name) )
+            if layer_template is not None:
+                raise ValueError("(!) layer_template cannot be changed while continuing the retagging.")
+            if sparse is not None and sparse != retagging_structure[layer_name]['sparse']:
+                raise ValueError( ("(!) sparse={!r} differs from the sparsity of the retagging in "+\
+                                   "progress ({!r}).").format(sparse, retagging_structure[layer_name]['sparse']) )
+            self._validate_retagger_against_retagging(retagger, retagging_structure[layer_name])
+            query = MissingRetaggedLayerQuery(retagged_layer=layer_name)
+        self.refresh()
+        retagging_struct = self._structure.load_retagging_structure()[layer_name]
+        data_iterator = self.select(query=query, layers=retagger.input_layers, progressbar=progressbar)
+        logger.info('retagging layer {!r}'.format(layer_name))
+        self._retag_texts(retagger, data_iterator, retagging_struct, query_length_limit)
+        if retagging_struct['n_blocks'] == 1 and 0 not in retagging_struct['completed_blocks']:
+            # Mark the (only) block as completed
+            self._structure.update_retagging(layer_name, retagger.__class__.__name__, 0)
+        self.finish_retagging(layer_name)
+
+    def finish_retagging(self, layer_name: str):
+        """Finishes retagging of the given layer.
+
+        Checks that all texts of the collection have been retagged, and then
+        swaps the retagged layer table with the old layer table (in a single
+        transaction): drops the old layer table (and its ngram index table, if
+        it exists), renames the retagged layer table, updates the structure of
+        the layer, and removes the layer from the retagged structure table.
+        If required, creates the index on the json column of the new layer table.
+
+        Note: retag_layer_block(...) calls this method automatically if it detects
+        that all blocks have been completed. Use this method if automatic finishing
+        was not possible (e.g. n_blocks was not specified, auto_finish was switched
+        off, or a worker was interrupted after it inserted all of its data).
+        """
+        self._finish_retagging(layer_name, finish_only_if_complete=False)
+
+    def _finish_retagging(self, layer_name: str, finish_only_if_complete: bool=False) -> bool:
+        """Finishes retagging of the given layer.
+           If finish_only_if_complete is set, then returns False instead of raising an
+           exception if the retagging is incomplete or has already been finished by
+           someone else. Returns True if the retagging was finished.
+        """
+        if not self.exists():
+            raise PgCollectionException("collection {!r} does not exist, can't finish retagging".format(self.name))
+        self.storage.raise_if_view_based('finish_retagging')
+        if self.version < '4.0':
+            raise PgCollectionException( ("Retagging layers is not supported in collection version {!r}. "+\
+                                          "Version 4.0+ is required.").format(self.version) )
+        layer_table = layer_table_name(self.name, layer_name)
+        layer_table_id = layer_table_identifier(self.storage, self.name, layer_name)
+        retagged_table = retagged_layer_table_name(self.name, layer_name)
+        retagged_table_id = retagged_layer_table_identifier(self.storage, self.name, layer_name)
+        schema_id = Identifier(self.storage.schema)
+        conn = self.storage.conn
+        conn.commit()
+        conn.autocommit = False
+        ngram_index_deleted = False
+        create_index = False
+        with conn.cursor() as cur:
+            try:
+                cur.execute(SQL('LOCK TABLE ONLY {} IN EXCLUSIVE MODE').format(
+                    structure_table_identifier(self.storage, self.name)))
+                self.refresh(omit_commit=True, omit_rollback=True)
+                retagging_structure = \
+                    self._structure.load_retagging_structure(omit_commit=True, omit_rollback=True)
+                retagged_table_exists = retagged_layer_table_exists(self.storage, self.name, layer_name,
+                                                                    omit_commit=True, omit_rollback=True)
+                if layer_name not in retagging_structure or not retagged_table_exists:
+                    if finish_only_if_complete and layer_name not in retagging_structure and not retagged_table_exists:
+                        # Already finished (e.g. by another worker)
+                        conn.rollback()
+                        return False
+                    if layer_name not in retagging_structure and not retagged_table_exists:
+                        raise PgCollectionException("Layer {!r} is not being retagged.".format(layer_name))
+                    elif layer_name not in retagging_structure:
+                        raise PgCollectionException( ("Layer {!r} is not registered as being retagged, "+\
+                                                      "but the retagged layer table exists. Use abort_retagging(...) "+\
+                                                      "to remove the table.").format(layer_name) )
+                    else:
+                        raise PgCollectionException( ("Retagged layer table of {!r} is missing. Use abort_retagging(...) "+\
+                                                      "and start the retagging again.").format(layer_name) )
+                if layer_name not in self._structure or self._structure[layer_name]['layer_type'] != 'detached':
+                    raise PgCollectionException( "Detached layer {!r} is missing from the collection.".format(layer_name) )
+                retagging_struct = retagging_structure[layer_name]
+                # Block insertions into the retagged table: wait until all writers have committed
+                cur.execute(SQL('LOCK TABLE ONLY {} IN EXCLUSIVE MODE').format(retagged_table_id))
+                # Check that all texts have been retagged
+                cur.execute(SQL('SELECT count(*) FROM {}').format(retagged_table_id))
+                retagged_count = cur.fetchone()[0]
+                cur.execute(SQL('SELECT count(*) FROM {}').format(collection_table_identifier(self.storage, self.name)))
+                texts_count = cur.fetchone()[0]
+                if retagged_count != texts_count:
+                    if finish_only_if_complete:
+                        conn.rollback()
+                        logger.info( ('retagging of layer {!r} cannot be finished yet: {} of {} texts '+\
+                                      'have been retagged').format(layer_name, retagged_count, texts_count) )
+                        return False
+                    raise PgCollectionException( ("Cannot finish retagging of layer {!r}: only {} of {} texts have "+\
+                                                  "been retagged. Use retag_layer_block(..., mode='append') or "+\
+                                                  "retag_layer(..., mode='append') to retag the missing texts.").format(
+                                                  layer_name, retagged_count, texts_count) )
+                if retagging_struct['sparse']:
+                    # Remove rows of empty layers
+                    cur.execute(SQL('DELETE FROM {} WHERE data IS NULL').format(retagged_table_id))
+                    logger.debug(cur.query.decode())
+                else:
+                    cur.execute(SQL('SELECT EXISTS (SELECT 1 FROM {} WHERE data IS NULL)').format(retagged_table_id))
+                    if cur.fetchone()[0]:
+                        raise PgCollectionException( ("Retagged layer table of non-sparse layer {!r} unexpectedly "+\
+                                                      "contains rows with NULL data.").format(layer_name) )
+                # Carry over values of meta columns from the old table
+                meta_columns = list(retagging_struct['meta'] or [])
+                if meta_columns:
+                    cur.execute(SQL('UPDATE {new} SET {assignments} FROM {old} WHERE {new}."text_id" = {old}."text_id"').format(
+                        new=retagged_table_id, old=layer_table_id,
+                        assignments=SQL(', ').join([SQL('{col} = {old}.{col}').format(col=Identifier(col), old=layer_table_id) \
+                                                    for col in meta_columns])))
+                    logger.debug(cur.query.decode())
+                # Find out names of the primary key index and the id sequence (old and new table)
+                def _pkey_and_sequence_names(table_id):
+                    regclass = Literal(table_id.as_string(conn))
+                    cur.execute(SQL("SELECT conname FROM pg_constraint WHERE conrelid = {}::regclass "
+                                    "AND contype = 'p'").format(regclass))
+                    pkey = cur.fetchone()
+                    cur.execute(SQL("SELECT s.relname FROM pg_class s JOIN pg_depend d ON d.objid = s.oid "
+                                    "WHERE d.refobjid = {}::regclass AND s.relkind = 'S'").format(regclass))
+                    seq = cur.fetchone()
+                    return (pkey[0] if pkey else None), (seq[0] if seq else None)
+                old_pkey, old_seq = _pkey_and_sequence_names(layer_table_id)
+                new_pkey, new_seq = _pkey_and_sequence_names(retagged_table_id)
+                # Drop the old layer table (and its ngram index table)
+                ngram_index_exists = layer_ngrams_table_exists(self.storage, self.name, layer_name,
+                                                               omit_commit=True, omit_rollback=True)
+                cur.execute(SQL('DROP TABLE {}').format(layer_table_id))
+                logger.debug(cur.query.decode())
+                if ngram_index_exists:
+                    cur.execute(SQL('DROP TABLE {}').format(layer_ngrams_table_identifier(self.storage, self.name, layer_name)))
+                    logger.debug(cur.query.decode())
+                    ngram_index_deleted = True
+                # Swap: rename the retagged table and its indexes / sequence
+                cur.execute(SQL('ALTER TABLE {} RENAME TO {}').format(retagged_table_id, Identifier(layer_table)))
+                logger.debug(cur.query.decode())
+                cur.execute(SQL('ALTER INDEX {}.{} RENAME TO {}').format(schema_id,
+                    Identifier( get_index_name_hash('%s__text_id' % retagged_table) ),
+                    Identifier( get_index_name_hash('%s__text_id' % layer_table) )))
+                if old_pkey is not None and new_pkey is not None and old_pkey != new_pkey:
+                    cur.execute(SQL('ALTER INDEX {}.{} RENAME TO {}').format(schema_id,
+                                    Identifier(new_pkey), Identifier(old_pkey)))
+                if old_seq is not None and new_seq is not None and old_seq != new_seq:
+                    cur.execute(SQL('ALTER SEQUENCE {}.{} RENAME TO {}').format(schema_id,
+                                    Identifier(new_seq), Identifier(old_seq)))
+                cur.execute(SQL("COMMENT ON TABLE {} IS {};").format(layer_table_id,
+                    Literal('created by {} on {} (retagged by {})'.format(self.storage.user, time.asctime(),
+                                                                         retagging_struct['retagger']))))
+                # Update structure of the layer & remove the retagging entry
+                cur.execute(SQL('UPDATE {structure} SET attributes = r.attributes, span_names = r.span_names, '
+                                'ambiguous = r.ambiguous, sparse = r.sparse, parent = r.parent, enveloping = r.enveloping, '
+                                'meta = r.meta, layer_type = r.layer_type, serialisation_module = r.serialisation_module, '
+                                'layer_template = r.layer_template FROM {retagged} r '
+                                'WHERE {structure}.layer_name = r.layer_name AND r.layer_name = {layer}').format(
+                                structure=structure_table_identifier(self.storage, self.name),
+                                retagged=retagged_structure_table_identifier(self.storage, self.name),
+                                layer=Literal(layer_name)))
+                logger.debug(cur.query.decode())
+                assert cur.rowcount == 1, '(!) Failed to update the structure of layer {!r}'.format(layer_name)
+                create_index = bool(retagging_struct['create_index'])
+                self._structure.remove_retagging(layer_name, omit_commit=True)
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                if conn.status == STATUS_BEGIN:
+                    # no exception, transaction in progress
+                    conn.commit()
+        self.refresh()
+        if ngram_index_deleted:
+            logger.warning( ('ngram index of the layer {!r} was deleted. If needed, add the ngram index '+\
+                             'to the retagged layer via create_layer_ngram_index(...).').format(layer_name) )
+        if create_index:
+            self.create_layer_index(layer_name, index_type='data')
+        logger.info('retagging of layer {!r} finished'.format(layer_name))
+        return True
+
+    def abort_retagging(self, layer_name: str):
+        """Discards an unfinished retagging of the given layer: drops the retagged
+           layer table and removes the layer from the retagged structure table.
+           The old layer remains unchanged.
+        """
+        if not self.exists():
+            raise PgCollectionException("collection {!r} does not exist, can't abort retagging".format(self.name))
+        self.storage.raise_if_view_based('abort_retagging')
+        conn = self.storage.conn
+        conn.commit()
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            try:
+                cur.execute(SQL('LOCK TABLE ONLY {} IN EXCLUSIVE MODE').format(
+                    structure_table_identifier(self.storage, self.name)))
+                retagging_structure = \
+                    self._structure.load_retagging_structure(omit_commit=True, omit_rollback=True)
+                retagged_table_exists = retagged_layer_table_exists(self.storage, self.name, layer_name,
+                                                                    omit_commit=True, omit_rollback=True)
+                if layer_name not in retagging_structure and not retagged_table_exists:
+                    raise PgCollectionException("Layer {!r} is not being retagged.".format(layer_name))
+                if retagged_table_exists:
+                    cur.execute(SQL('DROP TABLE {}').format(
+                        retagged_layer_table_identifier(self.storage, self.name, layer_name)))
+                    logger.debug(cur.query.decode())
+                if layer_name in retagging_structure:
+                    self._structure.remove_retagging(layer_name, omit_commit=True)
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                if conn.status == STATUS_BEGIN:
+                    # no exception, transaction in progress
+                    conn.commit()
+        logger.info('retagging of layer {!r} aborted'.format(layer_name))
+
     def delete_layer(self, layer_name, cascade=False):
         # Check collection status
         if not self.exists():
@@ -2111,6 +3060,19 @@ class PgCollection:
                                          "the following dependent layers also have ngram tables: {!r}; "+ \
                                          'set cascade=True to remove layer '+ \
                                          'along with its dependents, including ngram tables.').format(layer_name, dependent_layers_with_ngrams))
+        # Check whether deletable layers are affected by retagging
+        retagging_structure = self._structure.load_retagging_structure()
+        affected_by_retagging = \
+            PgCollection._get_layers_affected_by_retagging(retagging_structure)
+        if layer_name in affected_by_retagging:
+            status_msg = affected_by_retagging[layer_name]
+            raise PgCollectionException(f"can't delete layer {layer_name!r}, {status_msg}. "+ \
+                                         "abort retagging first, then delete the layer.")
+        for layer in deletable_layers:
+            if layer in affected_by_retagging:
+                status_msg = affected_by_retagging[layer]
+                raise PgCollectionException(f"can't delete layer {layer!r}, {status_msg}. "+ \
+                                             "abort retagging first, then delete the layer.")
         # Delete layers from structure table
         # a) get layer types
         deletable_layer_types = {}
@@ -2188,7 +3150,7 @@ class PgCollection:
         if not self.has_layer(layer_name):
             raise ValueError('collection does not have layer {!r}'.format(layer_name))
         else:
-            return layer_ngrams_table_table_exists(self.storage, self.name, layer_name)
+            return layer_ngrams_table_exists(self.storage, self.name, layer_name)
 
     def get_layer_names_by_type(self, layer_type:str='attached'):
         if not self.exists():

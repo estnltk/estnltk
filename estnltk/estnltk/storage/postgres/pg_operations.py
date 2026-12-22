@@ -6,10 +6,12 @@ import hashlib
 
 from estnltk import logger
 from estnltk.storage.postgres import structure_table_name
+from estnltk.storage.postgres import retagged_structure_table_name
 from estnltk.storage.postgres import collection_table_name
 from estnltk.storage.postgres import layer_table_name
 from estnltk.storage.postgres import fragment_table_name
 from estnltk.storage.postgres import layer_ngrams_table_name
+from estnltk.storage.postgres import retagged_layer_table_name
 
 pytype2dbtype = {
     "int": "integer",
@@ -161,6 +163,27 @@ def get_all_tables(storage, omit_commit: bool=False, view_based: bool=False):
     return tables
 
 
+def get_table_comment(storage, table_name, omit_commit: bool=False):
+    '''Fetches and returns comment of the given table from the database.'''
+    if storage.closed():
+        return None
+    result = None
+    with storage.conn.cursor() as c:
+        query = SQL("SELECT obj_description(c.oid, 'pg_class') AS comment "+\
+                    "FROM pg_catalog.pg_class c "+\
+                    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "+\
+                    "WHERE n.nspname = {schema} "+\
+                    "AND c.relname = {table_name}").format(schema=Literal(storage.schema), \
+                                                           table_name=Literal(table_name))
+        logger.debug(query.as_string(context=storage.conn))
+        c.execute( query )
+        result = c.fetchone()
+    if not omit_commit:
+        # make a commit to avoid 'idle in transaction' status
+        storage.conn.commit()
+    return result[0] if result is not None else result
+
+
 def get_total_size(storage, table_name_prefixes=None, omit_commit: bool=False):
     '''Finds a total size of tables in this storage, or, alternatively, 
        an aggregate size over tables prefixed with given table_name_prefixes. 
@@ -277,6 +300,11 @@ def structure_table_identifier(storage, collection_name):
     return table_identifier(storage, table_name)
 
 
+def retagged_structure_table_identifier(storage, collection_name):
+    table_name = retagged_structure_table_name(collection_name)
+    return table_identifier(storage, table_name)
+
+
 def layer_table_identifier(storage, collection_name, layer_name, layer_type='detached'):
     if layer_type=='detached':
         return table_identifier(storage, layer_table_name(collection_name, layer_name))
@@ -291,6 +319,8 @@ def layer_table_identifier(storage, collection_name, layer_name, layer_type='det
 def layer_ngrams_table_identifier(storage, collection_name, layer_name):
     return table_identifier(storage, layer_ngrams_table_name(collection_name, layer_name))
 
+def retagged_layer_table_identifier(storage, collection_name, layer_name):
+    return table_identifier(storage, retagged_layer_table_name(collection_name, layer_name))
 
 
 def layer_table_exists(storage, collection_name, layer_name, layer_type='detached', omit_commit: bool=False, omit_rollback: bool=False):
@@ -304,10 +334,14 @@ def layer_table_exists(storage, collection_name, layer_name, layer_type='detache
         raise NotImplementedError( error_msg )
 
 
-def layer_ngrams_table_table_exists(storage, collection_name, layer_name, omit_commit: bool=False, omit_rollback: bool=False):
+def layer_ngrams_table_exists(storage, collection_name, layer_name, omit_commit: bool=False, omit_rollback: bool=False):
     table_name = layer_ngrams_table_name(collection_name, layer_name)
     return table_exists(storage, table_name, omit_commit=omit_commit, omit_rollback=omit_rollback)
 
+def retagged_layer_table_exists(storage, collection_name, layer_name, omit_commit: bool=False, omit_rollback: bool=False):
+    '''Check for the existence of the retagged table. Only available if the layer is currently being retagged.'''
+    table_name = retagged_layer_table_name(collection_name, layer_name)
+    return table_exists(storage, table_name, omit_commit=omit_commit, omit_rollback=omit_rollback)
 
 def collection_table_exists(storage, collection_name, omit_commit: bool=False, omit_rollback: bool=False):
     table_name = collection_table_name(collection_name)
@@ -316,6 +350,10 @@ def collection_table_exists(storage, collection_name, omit_commit: bool=False, o
 
 def structure_table_exists(storage, collection_name, omit_commit: bool=False, omit_rollback: bool=False):
     table_name = structure_table_name(collection_name)
+    return table_exists(storage, table_name, omit_commit=omit_commit, omit_rollback=omit_rollback)
+
+def retagged_structure_table_exists(storage, collection_name, omit_commit: bool=False, omit_rollback: bool=False):
+    table_name = retagged_structure_table_name(collection_name)
     return table_exists(storage, table_name, omit_commit=omit_commit, omit_rollback=omit_rollback)
 
 
@@ -329,8 +367,18 @@ def drop_structure_table(storage, collection_name):
     drop_table(storage, table_name)
 
 
+def drop_retagged_structure_table(storage, collection_name):
+    table_name = retagged_structure_table_name(collection_name)
+    drop_table(storage, table_name)
+
+
 def drop_layer_ngrams_table(storage, collection_name, layer_name):
     table_name = layer_ngrams_table_name(collection_name, layer_name)
+    drop_table(storage, table_name)
+
+
+def drop_retagged_layer_table(storage, collection_name, layer_name):
+    table_name = retagged_layer_table_name(collection_name, layer_name)
     drop_table(storage, table_name)
 
 

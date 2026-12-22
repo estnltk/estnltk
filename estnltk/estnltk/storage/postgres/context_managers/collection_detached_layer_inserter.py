@@ -9,6 +9,7 @@ from estnltk_core import RelationLayer
 from estnltk.storage import postgres as pg
 from estnltk.storage.postgres import BufferedTableInsert
 from estnltk.storage.postgres.pg_operations import layer_table_identifier
+from estnltk.storage.postgres.pg_operations import retagged_layer_table_identifier
 
 
 class CollectionDetachedLayerInserter(object):
@@ -17,7 +18,7 @@ class CollectionDetachedLayerInserter(object):
 
     def __init__(self, collection, layer_name, extra_columns=[], 
                  buffer_size=10000, query_length_limit=5000000,
-                 sparse=False):
+                 sparse=False, retagged=False):
         """Initializes context manager for detached layer insertions.
         
         Parameters:
@@ -41,6 +42,19 @@ class CollectionDetachedLayerInserter(object):
             Whether the layer table is created as a sparse tabel which means
             that empty layers are not stored in the table.
             Note: collection version >= 3.0 is required for sparse tables.
+            (Default: False)
+        :param retagged: bool
+            Whether the layer table is created as a retagged layer tabel. 
+            During the retagging, layer data will be written into a new temporary 
+            table, and after the retagging has been completed, the temporary table 
+            will be swaped with the main layer table. 
+            If both sparse and retagged are set, then empty layers are not skipped, 
+            but inserted as rows with data = NULL. This marks the corresponding Text 
+            objects as processed (which is required for continuing an interrupted 
+            retagging and for detecting completion of the retagging). Rows with NULL 
+            data are removed before the retagged table is swapped with the main layer 
+            table.
+            (Default: False)
         """
         if collection is None or (isinstance(collection, pg.PgCollection) and not collection.exists()):
             raise pg.PgCollectionException("collection does not exist, can't create inserter")
@@ -54,12 +68,20 @@ class CollectionDetachedLayerInserter(object):
         if extra_columns:
             self.extra_columns = extra_columns
             self.columns.extend( extra_columns )
-        self.layer_table_identifier = layer_table_identifier(self.collection.storage, self.collection.name, layer_name)
+        if not retagged:
+            # original layer
+            self.layer_table_identifier = \
+                layer_table_identifier(self.collection.storage, self.collection.name, layer_name)
+        else:
+            # layer is being retagged
+            self.layer_table_identifier = \
+                retagged_layer_table_identifier(self.collection.storage, self.collection.name, layer_name)
         self.layer_name = layer_name
         self.buffer_size = buffer_size
         self.query_length_limit = query_length_limit
         self.buffered_inserter = None
         self.sparse_insert = sparse
+        self.retagged = retagged
         self.insert_counter = 0
         self.sparse_insert_counter = 0
         self.sparse_insert_extra_data_losses = 0
@@ -107,18 +129,31 @@ class CollectionDetachedLayerInserter(object):
         assert key is None or key is DEFAULT or isinstance(key, int)
         assert extra_data is None or isinstance(extra_data, list)
         if self.sparse_insert and len(layer) == 0:
-            # Sparse table: skip insertion of an empty layer
-            self.sparse_insert_counter += 1
-            # If extra metadata was provided, warn about the data loss
-            if extra_data is not None and len(extra_data) > 0:
-                # Display 5 warnings at maximum
-                if self.sparse_insert_extra_data_losses < 5:
-                    warnings.warn( ('Metadata items were lost during the sparse insertion '+\
-                                    'of layer {!r}. Do not use sparse layer if you want to '+\
-                                    'preserve metadata about an empty layer. Use non-sparse '+\
-                                    'layer instead.').format(layer.name) )
-                self.sparse_insert_extra_data_losses += 1
-            return
+            if self.retagged:
+                # Sparse retagged table: insert an empty layer as a row with NULL data 
+                # (such rows mark processed Text objects and will be removed after 
+                #  the retagging has been completed)
+                self.sparse_insert_counter += 1
+                if key is None:
+                    key = DEFAULT
+                values = [key, text_id, None]
+                if self.columns[3:]:
+                    values.extend( [None] * len(self.columns[3:]) )
+                self.buffered_inserter.insert(values=values)
+                return
+            else:
+                # Sparse table (without retagging): skip insertion of an empty layer
+                self.sparse_insert_counter += 1
+                # If extra metadata was provided, warn about the data loss
+                if extra_data is not None and len(extra_data) > 0:
+                    # Display 5 warnings at maximum
+                    if self.sparse_insert_extra_data_losses < 5:
+                        warnings.warn( ('Metadata items were lost during the sparse insertion '+\
+                                        'of layer {!r}. Do not use sparse layer if you want to '+\
+                                        'preserve metadata about an empty layer. Use non-sparse '+\
+                                        'layer instead.').format(layer.name) )
+                    self.sparse_insert_extra_data_losses += 1
+                return
         # Prepare data
         layer_json = layer_to_json( layer )
         if key is None:

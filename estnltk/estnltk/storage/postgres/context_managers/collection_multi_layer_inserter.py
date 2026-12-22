@@ -8,10 +8,11 @@ from estnltk.converters import layer_to_json
 from estnltk_core import Layer
 from estnltk_core import RelationLayer
 from estnltk.storage import postgres as pg
-from estnltk.storage.postgres import layer_table_identifier
 from estnltk.storage.postgres import layer_table_name
+from estnltk.storage.postgres import retagged_layer_table_name
 from estnltk.storage.postgres import BufferedMultiTableInsert
 from estnltk.storage.postgres.pg_operations import layer_table_identifier
+from estnltk.storage.postgres.pg_operations import retagged_layer_table_identifier
 
 
 class CollectionMultiLayerInserter(object):
@@ -23,8 +24,9 @@ class CollectionMultiLayerInserter(object):
        https://github.com/estnltk/estnltk/blob/ab676f28df06cabee3b7e1f17c9eeaa1f635831d/estnltk/estnltk/storage/postgres/context_managers/collection_detached_layer_inserter.py 
     '''
 
-    def __init__(self, collection, layers, sparse_layers: list=None, extra_columns: dict=None,
-                       buffer_size=10000, query_length_limit=5000000, log_doc_completions:bool=False ):
+    def __init__(self, collection, layers, sparse_layers: list=None, retagged_layers: list=None, 
+                       extra_columns: dict=None, buffer_size=10000, query_length_limit=5000000, 
+                       log_doc_completions:bool=False ):
         """Initializes context manager for multiple (detached) layer insertions.
         
         Parameters:
@@ -37,6 +39,11 @@ class CollectionMultiLayerInserter(object):
             List of layers which should be treated as sparse layers. This means 
             that only their non-empty instances are inserted in the layer table, 
             empty instances are skipped. 
+        :param retagged_layers: list
+            List of layers which should be inserted into retagged layer tabels. 
+            During the retagging, layer data will be written into temporary layer 
+            tables, and after the retagging has been completed, temporary tables 
+            will be swaped with main layer tables. 
         :param extra_columns: dict
             Mapping from layer names to extra columns to be inserted. Use this 
             if you want to insert additional data to some layer, e.g. fill in 
@@ -94,14 +101,28 @@ class CollectionMultiLayerInserter(object):
                 if layer not in self.layers:
                     raise Exception(f'(!) sparse_layer {layer} not in layers list {self.layers}.')
         self.sparse_layers = set(sparse_layers) if sparse_layers is not None else set()
+        # Validate retagged layers
+        assert retagged_layers is None or isinstance(retagged_layers, list)
+        if retagged_layers is not None:
+            for layer in retagged_layers:
+                if layer not in self.layers:
+                    raise Exception(f'(!) retagged_layer {layer} not in layers list {self.layers}.')
+        self.retagged_layers = set(retagged_layers) if retagged_layers is not None else set()
         # Make mapping from insertion phases to table names and columns
         self.insertion_phase_map = OrderedDict()
         insertable_tables = []
         # Layer tables
         for lid, layer_name in enumerate(self.layers):
-            layer_table = layer_table_name(collection.name, layer_name)
-            table_identifier = \
-                layer_table_identifier(self.collection.storage, self.collection.name, layer_name)
+            if layer_name not in self.retagged_layers:
+                # original layer
+                layer_table = layer_table_name(collection.name, layer_name)
+                table_identifier = \
+                    layer_table_identifier(self.collection.storage, self.collection.name, layer_name)
+            else:
+                # layer is being retagged
+                layer_table = retagged_layer_table_name(collection.name, layer_name)
+                table_identifier = \
+                    retagged_layer_table_identifier(self.collection.storage, self.collection.name, layer_name)
             layer_table_columns = ["id", "text_id", "data"]
             if layer_name in self.extra_columns:
                 layer_table_columns.extend( self.extra_columns.get(layer_name) )

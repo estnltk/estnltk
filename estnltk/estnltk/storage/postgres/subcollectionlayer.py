@@ -161,6 +161,8 @@ class PgSubCollectionLayer:
                                     progressbar=self.progressbar,
                                     return_index=self.return_index)
 
+    __read_subcollection_layer_cursor_counter = 0
+
     def __iter__(self):
         """
         Yields all subcollection elements ordered by the text_id 
@@ -185,8 +187,11 @@ class PgSubCollectionLayer:
             total = next(c)[0]
 
         structure = self.collection.structure
-        
-        with self.collection.storage.conn.cursor('read', withhold=True) as c:
+
+        self.__class__.__read_subcollection_layer_cursor_counter += 1
+        cur_name = 'subcollection_layer_read_{}'.format(self.__class__.__read_subcollection_layer_cursor_counter)
+
+        with self.collection.storage.conn.cursor(cur_name, withhold=True) as c:
             c.execute(self.sql_query)
             logger.debug(c.query.decode())
             data_iterator = Progressbar(iterable=c, total=total, initial=0, progressbar_type=self.progressbar)
