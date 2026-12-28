@@ -1426,6 +1426,14 @@ class PgCollection:
                 logger.info("overwriting output layer: {!r}".format(layer_name))
                 self.delete_layer(layer_name=layer_name, cascade=True)
             elif mode == 'append':
+                # Check whether the sparse value matches with the structure
+                struct_sparse = self.is_sparse(layer_name)
+                if struct_sparse != sparse:
+                    exception = PgCollectionException(f"can't append layer {layer_name!r}, inconsistent sparse values: "+\
+                                                      f"collection structure defines sparse={struct_sparse}, while create_"+\
+                                                      f"layer uses sparse={sparse}.")
+                    logger.error(exception)
+                    raise exception
                 logger.info("appending existing layer: {!r}".format(layer_name))
             else:
                 exception = PgCollectionException("can't create {!r} layer, the layer already exists".format(layer_name))
@@ -1760,6 +1768,15 @@ class PgCollection:
                     # Postpone layer deletion until all layers have been checked
                     deletable_layers.append(layer_name) 
                 elif mode == 'append':
+                    # Check whether the sparse value matches with the structure
+                    struct_sparse = self.is_sparse(layer_name)
+                    if (struct_sparse and layer_name not in sparse_layers) or \
+                       (not struct_sparse and layer_name in sparse_layers):
+                        exception = PgCollectionException(f"can't append layer {layer_name!r}, inconsistent sparse values: "+\
+                                                          f"collection structure defines sparse={struct_sparse} for {layer_name!r}, "+\
+                                                          f"while create_layers uses sparse_layers={sparse_layers!r}.")
+                        logger.error(exception)
+                        raise exception
                     logger.info("appending existing layer: {!r}".format(layer_name))
                 else:
                     exception = PgCollectionException("can't create {!r} layer, the layer already exists".format(layer_name))
