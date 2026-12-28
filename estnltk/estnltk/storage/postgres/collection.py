@@ -625,7 +625,8 @@ class PgCollection:
 
         If inserted Text objects contain layers, then these layers become "attached
         layers", meaning that they are stored in the same table as Text objects,
-        and these layers will always be retrieved with Text objects.
+        and these layers will be retrieved with Text objects in a single document 
+        access. 
         After the first Text object has been inserted, the attached layers of the
         collection are frozen. Which means that other insertable Text objects must
         have exactly the same layers (and attached layers cannot be changed after

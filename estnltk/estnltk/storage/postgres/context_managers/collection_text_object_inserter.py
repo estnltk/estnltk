@@ -124,7 +124,6 @@ class CollectionTextObjectInserter(object):
         assert self.buffered_inserter is not None
         # 1) Empty collection
         if self.collection._is_empty:
-            self.collection._is_empty = False
             if len(self.collection) == 0:
                 # Insert the first row
                 if key is None:
@@ -171,6 +170,8 @@ class CollectionTextObjectInserter(object):
                         # older collection versions: report data loss
                         logger.warning( ('possible data loss: skipped insertion of relation layers {!r}. collection version '+\
                                          '>= 4.0 is required for storing relation layers.').format( text.relation_layers ) )
+                # Finally, if everything was successful, then declare the collection as non-empty
+                self.collection._is_empty = False
                 return
             self.collection.storage.conn.commit()
             self.collection.structure.load()
