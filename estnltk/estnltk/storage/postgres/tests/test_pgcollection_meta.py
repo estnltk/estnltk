@@ -45,12 +45,27 @@ class TestPgCollectionMeta(unittest.TestCase):
                                             ('missing_metadata', 'str')]) )
         letters = 'ABCDEFGHIJ'
         with collection.insert() as collection_insert:
+            # Add Text-s that all define 'text_id', 'text_name' and 'text_letter',
+            # but don't define 'missing_metadata'
             for i in range(len(letters)):
                 text_str = 'See on {}. tekst.'.format(i+1)
                 collection_insert( Text( text_str ), 
                                    meta_data={'text_id': i,
                                               'text_name': '{}. tekst.'.format(i+1),
                                               'text_letter': letters[i]} )
+            # Now, add one last text that has a redundant key in meta_data. 
+            # This should raise a warning about lost metadata, because there 
+            # is no metadata column for the key
+            final_text_str = 'See on {}. tekst.'.format(len(letters)+1)
+            with self.assertWarnsRegex(UserWarning, \
+                                       r"Metadata item \('text_letter_lower', 'k'\) was "+
+                                        "lost during the text object insertion"):
+                collection_insert( Text( final_text_str ), 
+                                   meta_data={'text_id': len(letters),
+                                              'text_name': '{}. tekst.'.format(len(letters)+1),
+                                              'text_letter': 'K', 
+                                              'text_letter_lower': 'k'} )
+
         meta = collection.meta
         assert isinstance(meta, PgCollectionMeta)
         

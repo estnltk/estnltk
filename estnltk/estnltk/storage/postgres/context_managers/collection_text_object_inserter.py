@@ -1,3 +1,6 @@
+import warnings
+from collections.abc import Mapping
+
 from psycopg2.sql import SQL, DEFAULT
 
 from estnltk import logger
@@ -71,6 +74,7 @@ class CollectionTextObjectInserter(object):
         self.buffered_inserter = None
         self.insert_counter = 0
         self.relation_layer_data_losses = 0
+        self.metadata_value_losses = 0
 
 
     def __enter__(self):
@@ -128,16 +132,29 @@ class CollectionTextObjectInserter(object):
                 row = [ key, text_to_json(text) ]
                 if self._has_hidden_column:
                     row.append( False )
-                
+                # Collect and add metadata
+                used_meta_keys = set()
                 for k in self.collection.column_names[self.metadata_start_index:]:
                     if meta_data is None:
                         raise ValueError(('(!) Metadata columns exist, but meta_data is None. '+\
                                           'Please use meta_data={} if you want to leave metadata columns empty.'))
                     if k in meta_data:
                         m = meta_data[k]
+                        used_meta_keys.add(k)
                     else:
                         m = DEFAULT
                     row.append(m)
+                # Check for any lost meta_data items (no matching meta column)
+                if isinstance(meta_data, Mapping):
+                    for (k, v) in meta_data.items():
+                        if k not in used_meta_keys:
+                            # Display 5 warnings at maximum
+                            if self.metadata_value_losses < 5:
+                                meta_columns = self.collection.meta.columns
+                                warnings.warn( f'Metadata item {(k, v)!r} was lost during the text object '+\
+                                               f'insertion because there is no collection metadata column for '+\
+                                               f'{k!r}. Current collection metadata columns are: {meta_columns!r}' )
+                                self.metadata_value_losses += 1
                 self.buffered_inserter.insert( row )
                 self.insert_counter += 1
                 # set attached span layers of the collection
@@ -203,15 +220,29 @@ class CollectionTextObjectInserter(object):
         row = [key, text_to_json(text)]
         if self._has_hidden_column:
             row.append( False )
+        # Collect and add metadata
+        used_meta_keys = set()
         for k in self.collection.column_names[self.metadata_start_index:]:
             if meta_data is None:
                 raise ValueError(('(!) Metadata columns exist, but meta_data is None. '+\
                                   'Please use meta_data={} if you want to leave metadata columns empty.'))
             if k in meta_data:
                 m = meta_data[k]
+                used_meta_keys.add(k)
             else:
                 m = DEFAULT
             row.append(m)
+        # Check for any lost meta_data items (no matching meta column)
+        if isinstance(meta_data, Mapping):
+            for (k, v) in meta_data.items():
+                if k not in used_meta_keys:
+                    # Display 5 warnings at maximum
+                    if self.metadata_value_losses < 5:
+                        meta_columns = self.collection.meta.columns
+                        warnings.warn( f'Metadata item {(k, v)!r} was lost during the text object '+\
+                                       f'insertion because there is no collection metadata column for '+\
+                                       f'{k!r}. Current collection metadata columns are: {meta_columns!r}' )
+                        self.metadata_value_losses += 1
         self.buffered_inserter.insert( row )
         self.insert_counter += 1
 
