@@ -186,6 +186,21 @@ class TestPgCollectionMetaSelection(unittest.TestCase):
                             {'text_name': '2. tekst.'}, 
                             {'text_name': '3. tekst.'},
                             {'text_name': '4. tekst.'}]
+        # Finally, [:] or slice(None, None) should retrieve all metadata
+        selected = list(PgCollectionMetaSelection(collection, 
+                                                  selected_slice=slice(None, None),
+                                                  selected_attributes=['text_name'],
+                                                  return_index=False))
+        assert selected == [{'text_name': '1. tekst.'}, 
+                            {'text_name': '2. tekst.'}, 
+                            {'text_name': '3. tekst.'},
+                            {'text_name': '4. tekst.'},
+                            {'text_name': '5. tekst.'},
+                            {'text_name': '6. tekst.'},
+                            {'text_name': '7. tekst.'},
+                            {'text_name': '8. tekst.'},
+                            {'text_name': '9. tekst.'},
+                            {'text_name': '10. tekst.'}]
         self.storage.delete_collection(collection.name)
 
 

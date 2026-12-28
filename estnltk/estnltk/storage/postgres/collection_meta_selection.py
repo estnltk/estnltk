@@ -61,6 +61,7 @@ class PgCollectionMetaSelection:
         self.collection = collection
         # Validate parameters
         self.selected_indexes = None
+        self.has_selected_slice = False
         self.selected_slice_start = None
         self.selected_slice_stop  = None
         self.selected_attributes  = None
@@ -81,6 +82,7 @@ class PgCollectionMetaSelection:
                     raise KeyError("Invalid index slice {!r}".format(selected_slice))
                 self.selected_slice_start = selected_slice.start
                 self.selected_slice_stop  = selected_slice.stop
+                self.has_selected_slice = True
             else:
                 raise TypeError('selected_slice must be an instance of slice')
         if selected_attributes is not None:
@@ -124,8 +126,9 @@ class PgCollectionMetaSelection:
         if self.selected_indexes is not None:
             selection_criterion = \
                 (pg.IndexQuery( self.selected_indexes )).eval( self.collection )
-        elif self.selected_slice_start is not None or \
-             self.selected_slice_stop is not None:
+        elif self.has_selected_slice:
+            # Has selected slice. Note: if selected_slice_start and selected_slice_end 
+            # are both None, then metadata of the whole collection will be iterated 
             selection_criterion = \
                 (SliceQuery( self.selected_slice_start,
                              self.selected_slice_stop )).eval( self.collection )
