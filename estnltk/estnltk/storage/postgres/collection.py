@@ -1329,8 +1329,9 @@ class PgCollection:
                 Iterator over Text collection which generates tuples (`text_id`, `text`).
                 See method `PgCollection.select`.
             row_mapper: function
-                For each record produced by `data_iterator` return a list
-                of `RowMapperRecord` objects.
+                For each record produced by `data_iterator` return a `RowMapperRecord` 
+                object. `RowMapperRecord` specifies `layer` (the newly created layer) 
+                and `meta` (dict with layer's metadata). 
             tagger: Union[Tagger, RelationTagger]
                 tagger.get_layer_template method is called for creating the 
                 template of the new layer. 
@@ -1363,11 +1364,17 @@ class PgCollection:
                 Specifies how layer creation should handle existing layers. 
                 Possible modes:
                 * None / 'new' - creates a new layer. If the layer already exists in the collection, raises an exception.
-                * 'append'     - appends to an existing layer; annotates only those documents that are missing the layer.
-                                 raises an exception if the collection does not have the layer;
+                * 'append'     - appends to an existing layer; in the tagger mode, annotates only those documents that 
+                                 are missing the layer. raises an exception if the collection does not have the layer; 
+                                 Be aware: if you use `layer_template`, `data_iterator`, and `row_mapper` instead of 
+                                 `tagger`, and you need to continue an interrupted layer creation, then you must modify 
+                                 `data_iterator` in a way that existing layers will be skipped (e.g. add 
+                                 `MissingLayerQuery(layer_name)` to the query). 
                 * 'overwrite'  - deletes the old layer and creates a new layer in its place; 
                                  if the collection does not have the layer, then adds the new layer to the collection,
-                                 and fills with data;
+                                 and fills with data; 
+                                 (!) Be careful: all detached layers that depend on the overwritten layer are also 
+                                 deleted (without warning), and they are not created again.
             sparse: bool
                 Whether the layer table is created as a sparse tabel which means that empty layers are not stored in
                 the table. The layer search and iteration process is faster on sparse tables.
@@ -1691,6 +1698,8 @@ class PgCollection:
             * 'overwrite'  - deletes old layers (layer tables) and creates new layers; 
                              if the collection does not have corresponding layer tables, then adds 
                              new layer tables to the collection, and fills with data;
+                             (!) Be careful: all detached layers that depend on overwritten layers 
+                             are also deleted (without warning), and they are not created again.
         :param progressbar: str
             if 'notebook', display progressbar as a jupyter notebook widget
             if 'unicode', use unicode (smooth blocks) to fill the progressbar
